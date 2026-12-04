@@ -8,7 +8,7 @@ from utils.access import build_owner_where
 from datetime import datetime
 import pymysql
 
-from utils.alarm_rules import NOTIFY_PENDING
+from utils.alarm_rules import NOTIFY_FAILED, NOTIFY_PENDING
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +69,50 @@ class StockAlarm(BaseModel):
         except Exception:
             logger.exception('更新告警通知状态失败 id=%s', alarm_id)
             return False
+
+    @classmethod
+    def list_unsent(cls, hours=24, limit=20):
+        """
+        待补发的告警（P1-2）：pending / failed 且仍在补发窗口内。
+
+        - pending：落库后进程在回写状态前退出等异常情形；
+        - failed：SMTP 瞬时故障（网络抖动 / 限流），补发窗口内应重试；
+        - **不含 skipped**：跳过是明确的产品语义（分类开关关闭 / 总开关关闭 /
+          无收件人），补发只会重复得到 skipped，还会把设置改回来的机会刷掉。
+
+        JOIN stock_master 取 stock_name / stock_code / user_id：补发要按**订单归属人**
+        的开关与邮箱发（多用户数据隔离，2026-10-26 起）。
+
+        :param hours: 补发窗口（小时），非法值按 24 处理
+        :param limit: 单轮最多取多少条，非法值按 20 处理
+        :return: dict 行列表；查询失败返回 []
+        """
+        try:
+            hours = max(int(hours), 1)
+        except (TypeError, ValueError):
+            hours = 24
+        try:
+            limit = max(int(limit), 1)
+        except (TypeError, ValueError):
+            limit = 20
+
+        query = """
+        SELECT sa.id, sa.alarm_time, sa.alarm_text, sa.alarm_type, sa.alarm_subtype,
+               sa.alarm_level, sa.notify_status,
+               sm.stock_name, sm.stock_code, sm.user_id
+        FROM stock_alarm sa
+        JOIN stock_master sm ON sm.id = sa.stock_master_id
+        WHERE sa.notify_status IN (%s, %s)
+          AND sa.alarm_time >= DATE_SUB(NOW(), INTERVAL %s HOUR)
+        ORDER BY sa.alarm_time ASC
+        LIMIT %s
+        """
+        try:
+            rows = cls.execute_query(query, (NOTIFY_PENDING, NOTIFY_FAILED, hours, limit))
+            return [dict(row) for row in rows]
+        except Exception:
+            logger.exception('查询待补发告警失败')
+            return []
     
     @classmethod
     def get_by_stock_master_id(cls, stock_master_id, limit=10):

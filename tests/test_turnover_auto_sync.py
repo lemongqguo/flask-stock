@@ -106,8 +106,8 @@ class MaybeSyncTurnoverTest(unittest.TestCase):
         self.assertGreaterEqual(monitor._turnover_next_sync_at, before + 10800)
 
 
-class MonitorHookContractTest(unittest.TestCase):
-    """静态契约：调用点在雪球退避检查之前 + 状态字段暴露（不连库不起线程）。"""
+class TurnoverThreadContractTest(unittest.TestCase):
+    """静态契约：成交额同步由独立线程驱动，不再挂在监控主循环（2026-11-20 解耦）。"""
 
     @classmethod
     def setUpClass(cls):
@@ -115,15 +115,14 @@ class MonitorHookContractTest(unittest.TestCase):
         with open(path, encoding='utf-8') as f:
             cls.source = f.read()
 
-    def test_hook_before_xueqiu_backoff(self):
+    def test_not_hooked_in_monitor_loop(self):
+        # 主循环一轮 30 分钟以上，挂在那里 TURNOVER_AUTO_SYNC_INTERVAL 兑现不了
         loop = self.source.split('def monitor_loop', 1)[1]
-        hook = loop.index('self._maybe_sync_turnover()')
-        backoff = loop.index('backoff = self._xueqiu_backoff_remaining()')
-        self.assertLess(hook, backoff)
+        self.assertNotIn('self._maybe_sync_turnover()', loop)
 
-    def test_hook_wrapped_in_try(self):
-        loop = self.source.split('def monitor_loop', 1)[1]
-        self.assertIn('try:\n                self._maybe_sync_turnover()', loop)
+    def test_thread_started_and_joined(self):
+        self.assertIn('target=self._turnover_sync_loop', self.source)
+        self.assertIn('turnover.join(timeout=join_timeout)', self.source)
 
     def test_status_fields_exposed(self):
         self.assertIn("'turnover_last_sync_at': self._turnover_last_at", self.source)

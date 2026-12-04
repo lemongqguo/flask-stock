@@ -56,6 +56,7 @@ flask-stock/
 │   ├── ai_client.py       # OpenAI 兼容客户端（007）
 │   ├── ai_prompt.py       # 提示词组装与解析（007）
 │   ├── turnover_source.py # 成交额数据源（东财主源+腾讯备源，009）
+│   ├── quote_fallback.py  # 行情降级快照（东财/腾讯，雪球不可用时，2026-11-17）
 │   └── mail_sender.py     # 邮件发送
 ├── templates/             # HTML模板
 │   ├── base.html          # 基础模板（侧栏 + topbar + 双主题）
@@ -355,7 +356,7 @@ flask-stock/
 | monthly_limit | INT | 月度调用上限（0 = 不限），覆盖 `AI_MONTHLY_LIMIT` |
 | data_scope | VARCHAR(64) | 引用数据范围：`quote,valuation,indicator,kline` 逗号串 |
 | model | VARCHAR(64) | 默认模型（须在候选清单内），覆盖 `AI_MODEL`；NULL = 跟随环境变量。**单个** ID，整串会回退 |
-| dimensions | VARCHAR(128) | 默认分析维度：`valuation,technical,relative,position,risk` 逗号串；NULL = 全维度 |
+| dimensions | VARCHAR(128) | 默认分析维度：`valuation,technical,relative,position,quantitative,risk` 逗号串；NULL = 全维度 |
 | updated_at | TIMESTAMP | 更新时间（ON UPDATE） |
 
 #### market_daily_turnover (市场每日成交额表 · 009)
@@ -409,6 +410,10 @@ flask-stock/
 - Session会话管理 (`session['user_id']`)
 - Werkzeug密码哈希 (`generate_password_hash/check_password_hash`)
 - `@login_required` 装饰器保护路由
+- **全站 CSRF 防护（2026-11-17，T-06 闭环）**：Flask-WTF `CSRFProtect` 全局启用——POST 表单必须带
+  `{{ csrf_token() }}` 隐藏域（模板契约测试锁死「表单数 == token 数」），fetch 写操作必须带 `X-CSRFToken` 头
+  （`static/js/theme.js` 的 `csrfHeader()` 从 `<meta name="csrf-token">` 统一取）；校验失败 400 + 明确提示；
+  `PUBLIC_ENDPOINTS` 白名单（login / register / static / **healthz**）不要求登录
 
 ### 4.2 股票订单模块 (stock_bp)
 | 路由 | 方法 | 功能 |
@@ -443,6 +448,19 @@ flask-stock/
 4. **K线分析** - MA均线计算，金叉/死叉信号识别
 5. **告警检测** - 三档位阈值判断
 6. **邮件通知** - SMTP邮件发送
+7. **告警邮件失败补发（2026-11-17，P1-2）** - 每 `ALARM_RETRY_INTERVAL`（默认 1800s）扫一轮
+   `pending`/`failed`（`StockAlarm.list_unsent`，**不含 skipped**），按订单归属人的开关与邮箱补发，
+   主题带【补发】前缀 + 原始告警时间；成败都计间隔（防重试风暴），`skipped` 不回写，
+   总开关关闭时一行都不查（防 failed 被回写成 skipped 补不回来）
+8. **行情源降级链（2026-11-17，第四批）** - 雪球四条失败路径（无 Token / 退避中 / 格式异常 /
+   请求异常）接 `utils/quote_fallback.py`：按 `QUOTE_FALLBACK_ORDER`（默认 `tencent,eastmoney`）取东财 /
+   腾讯公开快照（无需 Token），返回与雪球路径同构 dict；**网络异常按源退避**
+   （`QUOTE_FALLBACK_BACKOFF_SECONDS`），解析失败不退避（防坏代码连坐），每股代码最小间隔
+   （`QUOTE_FALLBACK_MIN_INTERVAL`）；东财快照无 52 周高低，指标类告警按既有约定不参与判定
+
+**健康检查端点（2026-11-17，P1-1）**：`GET /healthz` 不要求登录（探针无会话），真取连接 `SELECT 1` +
+监控线程在跑两项全 ok 才 200，任一异常 503 `degraded`；`MONITOR_ENABLED=0` 不算故障；
+配置 `HEALTHZ_TOKEN` 时缺 token 按 404 处理（不暴露端点存在性），`?token=` / `X-Health-Token` 两种带法。
 
 **告警触发条件：**
 - **价格档位告警**：当前价 <= 第一档/第二档/第三档建仓价
@@ -491,8 +509,8 @@ flask-stock/
 |------|------|------|
 | `/stock/ai/` | GET | **搜索式工作台**：顶部 hero 搜索框（服务端真搜索）+ 主区「标的条 + 报告（评级大字 + 置信度条 + 维度 chips + 要点 / 支撑 / 风险 / 追问 / 免责声明）」+ 右栏「参数 + 指标快照 + 历史」；**不渲染全量标的列表**，标的由 `?stock_id=` 或搜索确定 |
 | `/stock/ai/api/search` | GET | 标的搜索 `?q=`：服务端参数化 `LIKE` 命中名称 / 代码，返回 ≤12 条 `{items:[{id,name,code,price,url}],total,truncated}`；`q` 为空返回空列表 |
-| `/stock/ai/analyze` | POST | 生成分析（可带 `model`、`dimensions[]`）→ 落库 → 回跳带 `report_id` |
-| `/stock/ai/ask` | POST | 基于最近一次正式分析追问（≤300 字），回答同样落库（`verdict='问答'`） |
+| `/stock/ai/analyze` | POST | 生成分析（可带 `model`、`dimensions[]`）→ 落库 → 回跳带 `report_id`。**2026-11-17 起异步化**：带 `X-Requested-With: fetch` 头（theme.js `initAiAnalyze()` 拦截 submit）时返回 JSON（失败 `{ok:false,error}` 400/502 不落 flash / 成功 `{ok:true,redirect,...}`），空态卡片里显示「思考中...」点阵动画（不挡页面，分析期间可切换其它页面）、失败行内提示；不带头（无 JS）仍走 flash + 回跳 |
+| `/stock/ai/ask` | POST | 基于最近一次正式分析追问（≤300 字），回答同样落库（`verdict='问答'`）。**2026-11-17 起异步化**：带 `X-Requested-With: fetch` 头（theme.js `initAskComposer()` 拦截发送键的 submit，Enter 走 `requestSubmit(sendBtn)` 同路）时返回 JSON（失败 `{ok:false,error}` 400/502 不落 flash / 成功 `{ok:true,redirect}`），composer hint 行显示「思考中...」点阵动画（不挡页面，等待期间可切换其它页面）、失败行内提示不丢输入；密钥面板两个 `formaction=/stock/ai/test` 的按钮按 submitter 放行不拦；不带头（无 JS）仍走 flash + 回跳 |
 | `/stock/ai/config` | POST | 保存参数：开关 / **模型** / **分析维度** / 温度 / 单次上限 / 月度上限 / 引用范围 |
 | `/stock/ai/test` | POST | 连通测试（真实请求，`max_output_tokens=16`） |
 
@@ -514,14 +532,22 @@ flask-stock/
 - **模型**：候选 = `AI_MODEL` + `AI_MODELS`（两个变量**都**按逗号 / 分号拆分，`AI_MODEL` 第一项排最前且是默认模型），
   `analyze` / `ask` / `config` 都做白名单校验，选中模型随请求下发并落库 `stock_ai_report.model`；
   清单**不校验网关是否真支持**，靠「连通测试」暴露；真正发出去的永远是**单个** ID（`default_model()`）；
-- **分析维度**（`models/stock_ai.DIMENSIONS`）：`valuation` 估值 / `technical` 技术面 / `relative` 相对强弱 /
-  `position` 52 周位置 / `risk` 风险。**每维都必须有本地数据支撑**，设计稿的「基本面 / 消息面」不提供；
+- **引用范围**（`models/stock_ai.DATA_SCOPES`）：`quote` 行情 / `valuation` 估值 / `indicator` 指标 /
+  `kline` K线 / **`alarm` 告警（2026-11-17 第四批新增，默认不含）**。勾了「告警」才查
+  `StockAlarm.get_by_stock_master_id(limit=5)`（查询失败降级为空列表，不阻断分析），提示词渲染
+  「近期系统告警」区域（无记录明说"无记录"，不编造）；alarm 是**附加项**——基础四项齐全时只勾它
+  不算「收了窄」（不出受限声明）；`PROMPT_VERSION` 随提示词结构变化递增（当前 `ai-007-v2`）；
+- **分析维度**（`models/stock_ai.DIMENSIONS`）：`valuation` 估值 / `technical`  技术面 / `relative` 相对强弱 /
+  `position` 52 周位置 / `quantitative` 量化角度（**2026-11-17 新增**：估值偏离 + 涨跌 + 位置 + 相对强弱的加权综合，
+  不引入新数据源）/ `risk` 风险。**每维都必须有本地数据支撑**，设计稿的「基本面 / 消息面」不提供；
   维度以中文标签进提示词（每维至少一条结论、缺数据就写「数据不足」），并落库 `content_json.dimensions`；
+  存过配置的老用户不会自动多出「量化角度」（`parse_dimensions` 按库里键走，需手动勾选）；
 - **标的搜索**在前端：`initTextFilters`（`theme.js`）按 `data-search`（名称 + 代码小写）即时过滤，不发请求、
   不改 URL；只覆盖页面已加载的前 200 只。
 
 **真实环境验证（2026-10-22）**：已在 OpenAI 兼容网关（`responses` 与 `chat` 两种风格）实跑
-连通测试、正式分析、追问与超时失败路径；单次输出 3k+ tokens 的**推理型模型建议把 `AI_TIMEOUT` 调到 120~180**。
+连通测试、正式分析、追问与超时失败路径；单次输出 3k+ tokens 的**推理型模型建议把 `AI_TIMEOUT` 调到 120~180**
+（2026-11-17 起 `.env` 已配 180，代码默认值仍 60）。
 
 ### 4.6 K线信号分析
 **信号判断逻辑：**
@@ -561,7 +587,7 @@ else:
 - 口径：沪=上证指数（1.000001/sh000001）、深=**深证成指**（0.399001/sz399001）、北=北证50（0.899050/bj899050）；三指数成交额字段均为全市场口径；合计不含基金债券；
 - **增量同步（2026-11-13，[ADR-008](./decisions/008-turnover-incremental-and-auto-sync.md)）**：库非空且最新距今 ≤100 自然日只取最近约 60 个交易日（东财动态 beg / 北证 lmt / 腾讯 count 单页）；库空 / 超窗 / `--full` 走全量；
 - **备源 60 日写入保护（仅全量路径）**：腾讯早年历史与东财口径差异大，全量 + 库非空时备源只 upsert 最近 60 个交易日；库为空可全量写入；增量窗口本身即保护，不叠加裁剪；
-- **自动同步（2026-11-13）**：监控线程 `_maybe_sync_turnover()` 默认每 3h 增量同步（`TURNOVER_AUTO_SYNC_ENABLED` / `TURNOVER_AUTO_SYNC_INTERVAL`），失败也计间隔、空库跳过、调用点在雪球退避前；
+- **自动同步（2026-11-13；2026-11-20 解耦为独立线程）**：独立线程 `turnover-sync` 按 `TURNOVER_AUTO_SYNC_INTERVAL`（默认 3h）调用 `_maybe_sync_turnover()`，失败也计间隔、空库跳过；不再挂在监控主循环上（主循环一轮 30 分钟以上，短间隔兑现不了）；
 - 缺失保留 NULL（北证 2022-04-29 前 / 深市开业前），页面渲染「—」不伪造 0；
 - 当日盘中快照允许被收盘终值覆盖（`ON DUPLICATE KEY UPDATE`）；
 - CLI：`flask import-turnover [csv路径]`（默认 example CSV，整体校验通过才写入）、`flask sync-turnover [--source auto|eastmoney|tencent] [--full]`（默认智能模式，`--full` 强制全量校准，建议每月一次）；
@@ -650,10 +676,19 @@ else:
 | `AI_API_STYLE` | `responses` 或 `chat`（兼容自建网关，007） | `responses` |
 | `AI_TEMPERATURE` / `AI_MAX_TOKENS` | 采样温度 / 单次输出上限（007） | `0.6` / `1200` |
 | `AI_MONTHLY_LIMIT` | 月度调用上限，达限拒绝（0 = 不限，007） | `200` |
-| `AI_TIMEOUT` | 外部调用超时秒数（必传，007）；**推理型模型建议 120~180** | `60` |
+| `AI_TIMEOUT` | 外部调用超时秒数（必传，007）；**推理型模型建议 120~180**（`.env` 已配 180） | `60` |
 | `TURNOVER_SYNC_COOLDOWN` | 市场成交额页面同步按钮冷却秒数（009，进程内存判定） | `60` |
-| `TURNOVER_AUTO_SYNC_ENABLED` | 监控线程成交额自动同步开关（009，2026-11-13 起） | `1` |
-| `TURNOVER_AUTO_SYNC_INTERVAL` | 自动同步间隔秒数（009，下限 60s，失败也计间隔） | `10800`（3h） |
+| `TURNOVER_AUTO_SYNC_ENABLED` | 监控线程成交额自动同步开关（009，2026-11-13 起 ） | `1` |
+| `TURNOVER_AUTO_SYNC_INTERVAL` | 自动同步间隔秒数（009，下限 60s，失败也计间隔 ） | `10800`（3h） |
+| `HEALTHZ_TOKEN` | 健康检查令牌（2026-11-17 起）：配置后 `/healthz` 必须带 `?token=` 或 `X-Health-Token` 头，否则按 404 处理 | 空（不启用） |
+| `ALARM_RETRY_ENABLED` | 告警邮件失败补发总开关（2026-11-17 起） | `1` |
+| `ALARM_RETRY_INTERVAL` | 补发扫描间隔秒数（下限 60s，成败都计间隔） | `1800`（30 分钟） |
+| `ALARM_RETRY_WINDOW_HOURS` | 只补发最近 N 小时内触发的告警 | `24` |
+| `ALARM_RETRY_BATCH` | 单轮最多补发条数 | `20` |
+| `QUOTE_FALLBACK_ENABLED` | 雪球不可用时降级到东财 / 腾讯公开快照的总开关（2026-11-17 起） | `1` |
+| `QUOTE_FALLBACK_ORDER` | 降级源顺序，逗号分隔（`tencent` / `eastmoney`） | `tencent,eastmoney` |
+| `QUOTE_FALLBACK_MIN_INTERVAL` | 同一股票代码降级请求最小间隔秒数（交易时段轮间隔为 0 时的唯一闸门） | `30` |
+| `QUOTE_FALLBACK_BACKOFF_SECONDS` | 单个降级源网络异常后的退避秒数（解析失败不退避） | `300` |
 
 > 说明：`IND_*` 为全局默认值，可按标的在 `stock_indicator_config` 中覆盖（字段留空即继承）。
 
@@ -815,10 +850,10 @@ python -m venv stockvenv
 2. 入口二选一：导航栏「AI 分析」→ 在**顶部搜索框**输入名称或代码（服务端真搜索，下拉可选）；
    或直接在**订单列表**点该行「标的」列右端的「AI 分析」按钮直达（`/stock/ai/?stock_id=<id>`）。
    页面不铺标的列表，未选标的时显示能力卡片与「最近分析」
-3. 右栏「分析参数」选**模型**（候选来自 `AI_MODEL` + `AI_MODELS`）、勾**分析维度**（估值 / 技术面 / 相对强弱 / 52 周位置 / 风险）
+3. 右栏「分析参数」选**模型**（候选来自 `AI_MODEL` + `AI_MODELS`）、勾**分析维度**（估值 / 技术面 / 相对强弱 / 52 周位置 / 量化角度 / 风险）
 4. 点「连通测试」确认配置可用（会消耗极少量 Token）
-5. 点「生成分析」：报告含评级（五档）、置信度、**本次维度 chips**、核心结论、关键要点、支撑依据、风险与免责声明
-6. 可在「追问」里就最近一次分析继续提问；问答同样落库并计入月度额度
+5. 点「生成分析」：空态卡片里显示「思考中...」点阵动画（推理型模型可能要 1~3 分钟；不挡页面，可以先去别的页面看看，完成后回到这里报告会自动展示）；完成后自动跳到报告——评级（五档）、置信度、**本次维度 chips**、核心结论、关键要点、支撑依据、风险与免责声明。失败时思考态消失、错误行内显示，表单参数不丢
+6. 可在「追问」里就最近一次分析继续提问；点发送 / 按 Enter 后 composer 显示「思考中...」点阵动画（不挡页面，等待期间可切换其它页面，完成后回到这里问答会自动展示），失败行内提示、输入内容不丢；问答同样落库并计入月度额度
 7. 「保存参数」把模型 / 维度 / 温度 / 单次上限 / 月度上限 / 引用范围存为默认（未勾选的数据段不进提示词）
 
 > 未启用时页面只显示原因并禁用「生成 / 追问 / 连通测试」（保存参数仍可点）；`AI_API_KEY` 只显示 `sk-***ab` 这类脱敏值。

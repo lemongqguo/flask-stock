@@ -26,17 +26,22 @@ from models.stock_ai import (
     StockAiReport,
     parse_dimensions,
 )
+from models.stock_alarm import StockAlarm
 from models.stock_indicator import StockIndicator
 from models.stock_kline import StockKline
 from models.stock_master import StockMaster
 from models.stock_warehouse import StockWarehouse
 from utils import ai_client
 from utils.ai_prompt import (
+    MAX_FOLLOWUP_TURNS,
     PROMPT_VERSION,
     build_context,
     build_followup_messages,
     build_messages,
+    finalize_report,
+    max_age_days,
     parse_report,
+    warn_days,
 )
 from utils.access import can_manage, owner_scope
 from utils.decorators import login_required
@@ -62,6 +67,7 @@ DIM_ICONS = {
     'technical': 'i-candles',
     'relative': 'i-compare',
     'position': 'i-target',
+    'quantitative': 'i-chart',
     'risk': 'i-shield',
 }
 
@@ -112,7 +118,70 @@ def _load_context(stock_id, scope=None):
     warehouse = StockWarehouse.get_by_stock_master_id(stock_id)
     indicator = StockIndicator.get_latest(stock_id)
     closes = StockKline.get_recent_closes(stock_id, limit=25)
-    return stock, build_context(stock, warehouse, indicator, closes, scope=scope)
+    # 告警上下文（第四批）：scope 勾了「告警」才查——没勾不花这次查询，
+    # 查询失败按空列表处理（提示词会说明"无记录"，不阻断分析）
+    alarms = None
+    if scope and 'alarm' in scope:
+        try:
+            alarms = StockAlarm.get_by_stock_master_id(stock_id, limit=5)
+        except Exception:
+            logger.exception('加载近期告警失败 stock_id=%s', stock_id)
+            alarms = []
+    return stock, build_context(stock, warehouse, indicator, closes, scope=scope, alarms=alarms)
+
+
+def _stale_message(context):
+    """
+    数据过期拦截：超过 `AI_DATA_MAX_AGE_DAYS` 直接拒绝分析。
+
+    过期数据上做技术面 / 位置判断没有意义，宁可让用户先跑采集；
+    未过期但偏旧的只在提示词里说明并扣可信度（`data_reliability`）。
+
+    :return: 拒绝原因；可以分析返回空串
+    """
+    age = (context or {}).get('data_age_days')
+    limit = max_age_days()
+    if age is None or age <= limit:
+        return ''
+    return (f'行情数据已是 {age} 天前（上限 {limit} 天），'
+            '为避免用过期数据出结论，请先运行指标采集后再试。')
+
+
+def _followup_history(stock_id, previous):
+    """
+    取多轮追问的历史：只拿**上一轮正式分析之后**的问答，升序。
+
+    `previous` 没有 `created_at`（测试桩 / 异常数据）时返回空列表——不猜顺序，
+    等价于退化成单轮追问，而不是把不相干的旧问答混进来。
+    """
+    since = (previous or {}).get('created_at')
+    if not since:
+        return []
+    history = []
+    for row in StockAiReport.list_followups_after(stock_id, since, limit=MAX_FOLLOWUP_TURNS):
+        content = row.get('content') or {}
+        question, answer = content.get('question'), content.get('answer')
+        if question and answer:
+            history.append({'question': question, 'answer': answer})
+    return history
+
+
+def _qa_thread(stock_id, latest_id):
+    """
+    报告页的「上文对话」：当前这条问答之前的最近几轮，按时间升序。
+
+    只用于展示；真正发给模型的顺序由 `_followup_history` 决定。
+    """
+    turns = []
+    for row in StockAiReport.list_followups(stock_id, limit=MAX_FOLLOWUP_TURNS + 1):
+        if row.get('id') == latest_id:
+            continue
+        content = row.get('content') or {}
+        if content.get('question') and content.get('answer'):
+            turns.append({'question': content['question'], 'answer': content['answer']})
+        if len(turns) >= MAX_FOLLOWUP_TURNS:
+            break
+    return list(reversed(turns))
 
 
 def _page_url(stock_id=None):
@@ -120,6 +189,21 @@ def _page_url(stock_id=None):
     if stock_id:
         return url_for('ai.page', stock_id=stock_id)
     return url_for('ai.page')
+
+
+def _wants_json():
+    """前端 fetch 异步提交（theme.js initAiAnalyze 带 `X-Requested-With: fetch`）时
+    返回 JSON；普通表单 POST（无 JS 时的渐进增强路径）仍走 flash + 回跳，行为不变。"""
+    return request.headers.get('X-Requested-With') == 'fetch'
+
+
+def _fail(message, redirect_url, status=400):
+    """失败响应分流：fetch 走 JSON（页面行内展示错误，不丢未保存的参数）；
+    普通 POST 保持既有的 flash + 回跳。"""
+    if _wants_json():
+        return jsonify({'ok': False, 'error': message}), status
+    flash(message, 'error')
+    return redirect(redirect_url)
 
 
 def _snapshot_map(stocks):
@@ -277,6 +361,7 @@ def page():
     latest = None
     snapshot = None
     price = None
+    thread = []
     signal_text, signal_tone = '—', 'flat'
     if stock_id:
         reports = StockAiReport.list_by_stock(stock_id, limit=HISTORY_LIMIT)
@@ -294,6 +379,9 @@ def page():
             picked = StockAiReport.get_by_id(report_id)
             if picked and picked.get('stock_master_id') == stock_id:
                 latest = picked
+        # 当前这条是追问时，把上文对话一并渲染（模型侧同属真正的多轮）
+        if latest and latest.get('verdict') == VERDICT_QA:
+            thread = _qa_thread(stock_id, latest.get('id'))
 
     # 未启用 / 未配置的原因由客户端给出：页面只展示，不自己拼一套判断
     ready, ready_reason = ai_client.is_ready()
@@ -320,6 +408,8 @@ def page():
         stock_id=stock_id,
         stock_total=_stock_total(),
         reports=reports,
+        thread=thread,
+        data_warn_days=warn_days(),
         recent=[] if stock_id else StockAiReport.list_recent(limit=RECENT_LIMIT),
         latest=latest,
         snapshot=snapshot,
@@ -379,36 +469,40 @@ def search():
 @ai_bp.route('/analyze', methods=['POST'])
 @login_required
 def analyze():
-    """生成一次分析并落库。失败一律回页面提示，不向浏览器抛异常。"""
+    """生成一次分析并落库。失败一律回页面提示，不向浏览器抛异常。
+
+    fetch 异步提交（`X-Requested-With: fetch`）时返回 JSON：点「生成分析」后页面停在
+    原地显示「分析中」浮层，成功回跳报告、失败行内提示——整页 POST 要干等 AI 响应
+    （推理型模型可达数分钟），失败回跳还会丢掉用户刚改的参数。
+    """
     stock_id = request.form.get('stock_id', type=int)
     if not stock_id:
-        flash('请先选择标的', 'error')
-        return redirect(url_for('ai.page'))
+        return _fail('请先选择标的', url_for('ai.page'))
 
     config = StockAiConfig.effective()
     ready, reason = ai_client.is_ready()
     if not ready:
-        flash(reason, 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail(reason, url_for('ai.page', stock_id=stock_id))
     if not config['enabled']:
-        flash('AI 分析已在参数里关闭，请先在下方开启。', 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail('AI 分析已在参数里关闭，请先在下方开启。', url_for('ai.page', stock_id=stock_id))
 
     usage = _usage(config['monthly_limit'])
     if _limit_reached(usage):
-        flash(f"本月调用已达上限（{usage['limit']} 次），请调整月度上限或下月再试。", 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail(f"本月调用已达上限（{usage['limit']} 次），请调整月度上限或下月再试。",
+                     url_for('ai.page', stock_id=stock_id))
 
     model, dim_keys, selection_error = _selection(config)
     if selection_error:
-        flash(selection_error, 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail(selection_error, url_for('ai.page', stock_id=stock_id))
     dim_labels = [DIMENSIONS[key] for key in dim_keys]
 
     stock, context = _load_context(stock_id, config['scope'])
     if not stock:
-        flash('标的不存在或已被删除', 'error')
-        return redirect(url_for('ai.page'))
+        return _fail('标的不存在或已被删除', url_for('ai.page'))
+
+    stale = _stale_message(context)
+    if stale:
+        return _fail(stale, url_for('ai.page', stock_id=stock_id))
 
     result = ai_client.call_ai(
         build_messages(context, dim_labels),
@@ -417,10 +511,11 @@ def analyze():
         model=model,
     )
     if not result['ok']:
-        flash(f"分析失败：{result['error']}", 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        # 上游（模型网关）失败：JSON 路径用 502，与参数类错误区分
+        return _fail(f"分析失败：{result['error']}", url_for('ai.page', stock_id=stock_id), status=502)
 
-    report = parse_report(result['text'])
+    # 代码层最后一道闸门：可信度、引用校验、数据缺口降级
+    report = finalize_report(parse_report(result['text']), context)
     content = {
         'summary': report['summary'],
         'points': report['points'],
@@ -429,6 +524,12 @@ def analyze():
         'disclaimer': report['disclaimer'],
         'raw': report['raw'],
         'parsed': report['parsed'],
+        'confidence_level': report.get('confidence_level'),
+        'reliability': report.get('reliability'),
+        'degraded': report.get('degraded'),
+        'verdict_capped': report.get('verdict_capped'),
+        'degrade_reason': report.get('degrade_reason'),
+        'unverified_supports': report.get('unverified_supports'),
         'context': context,
         'scope': config['scope'],
         'dimensions': dim_labels,
@@ -448,66 +549,83 @@ def analyze():
     elif not report['parsed']:
         flash('分析已保存，但模型未按约定格式返回，已按纯文本摘要展示。', 'warning')
     else:
-        flash(f"分析完成：{report['verdict']}"
-              f"（置信度 {int(report['confidence']) if report['confidence'] is not None else '—'}），"
-              f"模型 {result['model']}，消耗 {result['tokens']} tokens。", 'success')
-    return redirect(url_for('ai.page', stock_id=stock_id, report_id=new_id or ''))
+        level = report.get('confidence_level') or '—'
+        reliability = report.get('reliability') or {}
+        score = reliability.get('score')
+        score_text = f'{score}%' if score is not None else '—'
+        note = f"，因数据缺口评级降为「{report['verdict']}」" if report.get('verdict_capped') else ''
+        flash(f"分析完成：{report['verdict']}（模型自评 {level}"
+              f"，数据可信度 {score_text}{note}），"
+              f"模型 {result['model']}，消耗 {result['tokens']} tokens。",
+              'warning' if report.get('verdict_capped') else 'success')
+    target = url_for('ai.page', stock_id=stock_id, report_id=new_id or '')
+    if _wants_json():
+        # flash 已入会话：前端 window.location 落到目标页时原样展示
+        return jsonify({
+            'ok': True,
+            'redirect': target,
+            'verdict': report['verdict'],
+            'tokens': result['tokens'],
+            'parsed': report['parsed'],
+        })
+    return redirect(target)
 
 
 @ai_bp.route('/ask', methods=['POST'])
 @login_required
 def ask():
-    """基于最近一次正式分析追问；问答同样留痕，便于复盘。"""
+    """基于最近一次正式分析追问；问答同样留痕，便于复盘。
+
+    与 analyze 同构的渐进增强：fetch 异步提交（`X-Requested-With: fetch`）走 JSON
+    （成功返回 redirect，前端整页落定；失败行内提示，输入内容不丢）；
+    普通表单 POST（无 JS）保持 flash + 回跳。"""
     stock_id = request.form.get('stock_id', type=int)
     question = (request.form.get('question') or '').strip()
+    page_url = url_for('ai.page', stock_id=stock_id) if stock_id else url_for('ai.page')
     if not stock_id:
-        flash('请先选择标的', 'error')
-        return redirect(url_for('ai.page'))
+        return _fail('请先选择标的', url_for('ai.page'))
     if not question:
-        flash('追问内容不能为空', 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail('追问内容不能为空', page_url)
     if len(question) > QUESTION_MAX_LENGTH:
-        flash(f'追问内容过长（上限 {QUESTION_MAX_LENGTH} 字）', 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail(f'追问内容过长（上限 {QUESTION_MAX_LENGTH} 字）', page_url)
 
     config = StockAiConfig.effective()
     ready, reason = ai_client.is_ready()
     if not ready:
-        flash(reason, 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail(reason, page_url)
     if not config['enabled']:
-        flash('AI 分析已在参数里关闭，请先在下方开启。', 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail('AI 分析已在参数里关闭，请先在下方开启。', page_url)
 
     previous = StockAiReport.latest_analysis(stock_id)
     if not previous:
-        flash('请先生成一次分析，再进行追问', 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail('请先生成一次分析，再进行追问', page_url)
 
     usage = _usage(config['monthly_limit'])
     if _limit_reached(usage):
-        flash(f"本月调用已达上限（{usage['limit']} 次），请调整月度上限或下月再试。", 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail(f"本月调用已达上限（{usage['limit']} 次），请调整月度上限或下月再试。", page_url)
 
     model, _, selection_error = _selection(config)
     if selection_error:
-        flash(selection_error, 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail(selection_error, page_url)
 
     stock, context = _load_context(stock_id, config['scope'])
     if not stock:
-        flash('标的不存在或已被删除', 'error')
-        return redirect(url_for('ai.page'))
+        return _fail('标的不存在或已被删除', url_for('ai.page'))
 
+    stale = _stale_message(context)
+    if stale:
+        return _fail(stale, page_url)
+
+    # 多轮：把上一轮分析之后的问答按顺序回放给模型（最多 MAX_FOLLOWUP_TURNS 轮）
+    history = _followup_history(stock_id, previous)
     result = ai_client.call_ai(
-        build_followup_messages(context, question, previous.get('content')),
+        build_followup_messages(context, question, previous.get('content'), history),
         temperature=config['temperature'],
         max_tokens=config['max_tokens'],
         model=model,
     )
     if not result['ok']:
-        flash(f"追问失败：{result['error']}", 'error')
-        return redirect(url_for('ai.page', stock_id=stock_id))
+        return _fail(f"追问失败：{result['error']}", page_url, status=502)
 
     new_id = StockAiReport.create(
         stock_master_id=stock_id,
@@ -515,14 +633,19 @@ def ask():
         prompt_version=PROMPT_VERSION,
         verdict=VERDICT_QA,
         confidence=None,
-        content={'question': question, 'answer': result['text'], 'parsed': True},
+        content={'question': question, 'answer': result['text'],
+                 'parsed': True, 'history_turns': len(history)},
         tokens_used=result['tokens'],
     )
     if new_id is None:
-        flash('追问已得到回答，但保存失败，请重试。', 'error')
-    else:
-        flash(f"追问完成，消耗 {result['tokens']} tokens。", 'success')
-    return redirect(url_for('ai.page', stock_id=stock_id, report_id=new_id or ''))
+        return _fail('追问已得到回答，但保存失败，请重试。', page_url)
+    turns = f"（已带入 {len(history)} 轮上文）" if history else ''
+    flash(f"追问完成{turns}，消耗 {result['tokens']} tokens。", 'success')
+    redirect_url = url_for('ai.page', stock_id=stock_id, report_id=new_id)
+    if _wants_json():
+        # flash 照常入会话：整页落定后顶部显示成功条
+        return jsonify({'ok': True, 'redirect': redirect_url})
+    return redirect(redirect_url)
 
 
 def _parse_config_form():

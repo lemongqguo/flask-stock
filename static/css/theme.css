@@ -206,8 +206,19 @@ a { color: inherit; text-decoration: none; }
   background: linear-gradient(180deg, var(--surface), var(--bg));
   padding: 20px 14px; position: sticky; top: 0; height: 100vh;
   display: flex; flex-direction: column; gap: 20px;
+  /* 矮屏（笔记本浏览器可视高度 < 约 730px）时四组导航 + 底部状态卡放不下，
+     不设滚动就会溢出 100vh 的盒子、盖到主区上并被视口裁掉（2026-11-24）。
+     这里让侧栏自身纵向滚动：空间够时 margin-top:auto 仍把状态卡顶到底部。 */
+  overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin;
   transition: width .18s var(--ease), padding .18s var(--ease);
 }
+/* 侧栏滚动条收窄，避免占掉 236px 里的可视宽度 */
+.sidebar::-webkit-scrollbar { width: 6px; }
+.sidebar::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+.sidebar::-webkit-scrollbar-track { background: transparent; }
+/* 滚动容器里的 flex 子项默认会收缩，导航项被压扁后文字会互相重叠；
+   固定为内容高度，让溢出走滚动而不是挤压 */
+.sidebar > * { flex: 0 0 auto; }
 .brand { display: flex; align-items: center; gap: 11px; padding: 0 8px; }
 .brand-mark {
   width: 34px; height: 34px; border-radius: 10px;
@@ -807,6 +818,8 @@ tbody tr:hover .row-actions { opacity: 1; }
 .ai-disclaimer > svg { flex: 0 0 14px; margin-top: 2px; color: var(--accent); }
 .ai-qa-q { font-size: 13.5px; font-weight: 600; margin-bottom: 8px; display: flex; gap: 8px; }
 .ai-qa-a { font-size: 13px; line-height: 1.75; color: var(--text-2); white-space: pre-wrap; }
+.ai-pending-ask[hidden] { display: none; }
+.ai-qa-pending { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 .ai-checks { display: flex; flex-wrap: wrap; gap: 6px 14px; padding-top: 2px; }
 .ai-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); cursor: pointer; }
 .ai-check input { accent-color: var(--accent); }
@@ -895,20 +908,25 @@ tbody tr:hover .row-actions { opacity: 1; }
 
 /* ------------------------------ AI 分析工作台（007） ------------------------------ */
 /* 顶部：居中大搜索框定标的（标的不再铺成整列列表） */
+/* 注意：这里不能用 overflow: hidden（曾经用来裁背景光斑）——
+   搜索框下拉是绝对定位浮层，会被一起裁掉，结果一多就被下方的 .ai-work 卡片截断。
+   背景层自己带 border-radius: inherit 就够贴合圆角了。 */
 .ai-hero {
-  position: relative; overflow: hidden; margin-bottom: 18px;
+  position: relative; margin-bottom: 18px;
   padding: 34px 28px 24px; border-radius: var(--radius);
   border: 1px solid var(--border-soft); background: var(--surface);
+  /* 让下拉浮层盖住下方工作台；保持低于顶部 sticky 顶栏（z-index: 20） */
+  z-index: 5;
 }
 .ai-hero::before {
-  content: ""; position: absolute; inset: 0; pointer-events: none;
+  content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
   background:
     radial-gradient(620px 260px at 16% -12%, var(--accent-soft), transparent 70%),
     radial-gradient(560px 260px at 88% -4%, var(--violet-soft), transparent 70%),
     radial-gradient(520px 220px at 50% 128%, var(--info-soft), transparent 70%);
 }
 .ai-hero::after {
-  content: ""; position: absolute; inset: 0; pointer-events: none;
+  content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
   background-image: linear-gradient(var(--grid-line) 1px, transparent 1px),
                     linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
   background-size: 46px 46px;
@@ -1049,6 +1067,9 @@ tbody tr:hover .row-actions { opacity: 1; }
 .ask-key[hidden] { display: none; }
 .ask-key .input { flex: 1 1 240px; min-width: 0; }
 .ask-key-now { flex: 1 1 100%; font-size: 11.5px; color: var(--muted); }
+/* 追问异步提交的「思考中」（theme.js initAskComposer 控制显隐，复用点阵动画） */
+.ask-thinking { display: inline-flex; align-items: center; gap: 6px; margin-left: 6px; color: var(--muted); }
+.ask-thinking[hidden] { display: none; }
 .ask-hint { margin-top: 8px; font-size: 11px; color: var(--muted); }
 .disclaimer { font-size: 11.5px; color: var(--muted); line-height: 1.7; padding: 14px 20px; border-top: 1px solid var(--border-soft); background: var(--surface-2); border-radius: 0 0 var(--radius) var(--radius); }
 
@@ -1096,6 +1117,41 @@ tbody tr:hover .row-actions { opacity: 1; }
   .ai-catalog { padding: 4px 16px 18px; }
   .ai-recent { padding: 0 16px 18px; }
 }
+
+/* AI 生成分析：「思考中」状态 + 失败行内提示（theme.js initAiAnalyze，2026-11-17）。
+   整页 POST 干等 AI 响应时浏览器只有标签页转圈，失败回跳还会丢参数——异步化后
+   「思考中」就放在空态卡片里（不挡页面，分析期间可切换其它页面），
+   错误停在原地展示、参数保留。 */
+/* AI 分析「思考中」状态（2026-11-17，借鉴腾讯客户端）：点阵依次呼吸 + 文案，
+   就放在空态卡片里，不弹全屏浮层——分析期间可以照常切换其它页面 */
+.ai-thinking {
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+  padding: 40px 20px; text-align: center;
+}
+.ai-thinking[hidden] { display: none; }
+.ai-thinking-dots { display: inline-flex; gap: 6px; }
+.ai-thinking-dots i {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--muted);
+  animation: ai-dot-pulse 1.2s ease-in-out infinite;
+}
+.ai-thinking-dots i:nth-child(2) { animation-delay: .15s; }
+.ai-thinking-dots i:nth-child(3) { animation-delay: .3s; }
+.ai-thinking-dots i:nth-child(4) { animation-delay: .45s; }
+@keyframes ai-dot-pulse {
+  0%, 60%, 100% { opacity: .25; transform: scale(.85); }
+  30% { opacity: 1; transform: scale(1); }
+}
+.ai-thinking-title { font-size: 14px; font-weight: 700; color: var(--text); }
+.ai-thinking-hint { margin: 0; font-size: 12.5px; color: var(--muted); line-height: 1.7; max-width: 360px; }
+.ai-analyze-error {
+  display: flex; align-items: flex-start; gap: 8px; margin-top: 10px;
+  padding: 10px 12px; border-radius: var(--radius-sm); font-size: 12.5px; line-height: 1.6;
+  background: var(--up-soft); border: 1px solid color-mix(in srgb, var(--up) 35%, transparent);
+  color: var(--text);
+}
+.ai-analyze-error[hidden] { display: none; }
+.ai-analyze-error svg { flex: 0 0 15px; margin-top: 2px; color: var(--up); }
 
 /* ============================================================================
    市场成交额看板（009 · 2026-11-12 用户模板移植）

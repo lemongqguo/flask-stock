@@ -635,7 +635,7 @@ POST /stock/ai/analyze
 | `model` | 否 | 必须位于服务端候选模型清单；缺省使用已保存模型或默认模型 |
 | `dimensions` | 否 | 可重复提交；缺省使用已保存维度 |
 
-`dimensions` 可选值：`valuation`、`technical`、`relative`、`position`、`risk`。
+`dimensions` 可选值：`valuation`、`technical`、`relative`、`position`、`quantitative`（2026-11-17 新增）、`risk`。
 
 ```bash
 curl -sS -L \

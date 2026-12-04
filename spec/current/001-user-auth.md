@@ -1,6 +1,6 @@
 # 001 用户认证（User Authentication）
 
-**状态**：已实现　|　**最后更新**：2026-10-26　|　**实现**：`views/auth.py`、`models/user.py`、`utils/decorators.py`、`utils/access.py`、`app.py`
+**状态**：已实现　|　**最后更新**：2026-11-17　|　**实现**：`views/auth.py`、`models/user.py`、`utils/decorators.py`、`utils/access.py`、`app.py`
 **相关变更**：[2026-10-21 M1 缺陷治理](../changes/2026-10-21-m1-defect-hardening.md)（已修复 D-10 死代码、D-12 过期 API）、
 [2026-10-26 多用户数据隔离](../archive/changes/2026-10-26-multi-user-ownership.md)（新增角色与数据归属）
 
@@ -82,6 +82,17 @@
 - **失败关闭**：会话不完整 → `owner_scope()` 返回哨兵 `NO_ACCESS`，查询生成 `1 = 0`（空集），
   绝不退化成"全量"。
 
+### 3.8 全站 CSRF 防护（2026-11-17，T-06 闭环）
+
+- Flask-WTF `CSRFProtect` 在 `app.py` 全局启用（该依赖早已在 `requirements.txt`，此前从未启用）。
+- **模板表单**：所有 POST 表单必须带 `{{ csrf_token() }}` 隐藏域；契约测试锁死「每个模板的 POST 表单数 == csrf_token 隐藏域数」
+  （`tests/test_csrf_protection.py`），新增模板漏带时先红。
+- **fetch 写操作**：`static/js/theme.js` 的 `csrfHeader()` 从 `<meta name="csrf-token">`（base.html 与独立的 auth.html 各自携带）取 token，
+  统一为 POST fetch 带 `X-CSRFToken` 头；模板内联的 fetch POST（告警设置 save-all、成交额看板同步）同样带头。
+- **校验失败**：`CSRFError` → 400 + 「页面可能已停留过久，请刷新后重试（CSRF 保护已启用）」，不暴露内部细节。
+- **GET 只读端点不受影响**（CSRFProtect 只校验写方法）；`/healthz`（2026-11-17 新增，见 [004](./004-monitor-service.md)）
+  是公开只读端点，与 login / register / static 一同列入 `PUBLIC_ENDPOINTS` 白名单，不要求登录。
+
 ## 4. 验收条件
 
 1. 未登录访问 `/stock/list` → 302 到登录页。
@@ -91,21 +102,20 @@
 5. 旧密码错误 / 两次新密码不一致 → 修改失败且 session 不失效。
 6. 登出后再访问受保护页面 → 重新要求登录。
 7. `next` 为外站 URL 时不被跟随（仅允许同站相对路径）。
-8. 保存资料后重新进入 `/profile`，用户名 / 邮箱 / 手机号 / 基准指数与四个开关都保持已保存的值
+8. 保存资料后重新进入 `/profile`，用户名 / 邮箱 / 手机号 / 基准指数与四个开关都 保持已保存的值
    （回归用例 `tests/test_account_profile.py`）。
-9. 用户名与他人重名 / 邮箱不含 `@` / 基准填了白名单外的代码 → 页面报错且**不落库**。
-10. 全库第一个注册的用户 `role='admin'`；之后注册的为 `user`（回归用例 `tests/test_multi_user_ownership.py::UserRoleTest`）。
-11. 登录后 session 中带有 `role`；登出后被清除。
-12. 会话缺失 `user_id` 时 `owner_scope()` 返回 `NO_ACCESS`，相关查询返回空集而不是全量。
+9. **不带 / 带错 csrf_token 的 POST → 400；带真 token 放行**（`tests/test_csrf_protection.py` 行为契约）。
+10. 用户名与他人重名 / 邮箱不含 `@` / 基准填了白名单外的代码 → 页面报错且**不落库**。
+11. 全库第一个注册的用户 `role='admin'`；之后注册的为 `user`（回归用例 `tests/test_multi_user_ownership.py::UserRoleTest`）。
+12. 登录后 session 中带有 `role`；登出后被清除。
+13. 会话缺失 `user_id` 时 `owner_scope()` 返回 `NO_ACCESS`，相关查询返回空集而不是全量。
 
 ## 5. 已知限制
 
 - **无密码复杂度要求**（只校验长度 ≥ 6），无注册验证码与登录频率限制。
-- **无 CSRF 防护**：`requirements.txt` 引入了 Flask-WTF，但全项目未启用 CSRF Token，所有 POST 表单裸奔。
-- **权限粒度只有一层**：只有 `user` / `admin` 两种角色，没有细粒度授权（如"只看某个分组"）。
+- **权限粒度只有一层**：只有 `user` / `admin` 两种角色，没有细粒度授权（如"只看 某个分组"）。
   需要更多角色时应另立变更扩展 `users.role` 枚举与 `utils/access.py`，而不是在各视图里写死判断。
 - **角色变更需重新登录**：角色在登录时写入 session，在库里改角色不会影响已登录会话。
-- **仍有 CSRF 缺口**（见上一节），admin 账号同样受影响。
 - 无"记住我"、无登录失败锁定、无审计日志。
 - **基准指数的雪球符号未经联网实测**：当前环境 Token 失效（`400016`），`SH000001` / `SH000300` /
   `SZ399006` / `HKHSI` 四个符号只能在使用时由「最新交易日」是否为空来暴露采集是否成功（页面已显式展示）。

@@ -11,12 +11,14 @@ D-11 修复：日志同时输出到控制台与文件（原来仅在非 debug �
 """
 import logging
 import os
+import time
 
 import click
-from flask import Flask, has_request_context, redirect, render_template, request, session, url_for
+from flask import Flask, has_request_context, jsonify, redirect, render_template, request, session, url_for
+from flask_wtf.csrf import CSRFError, CSRFProtect
 
 from config import Config, validate_runtime_settings
-from database import init_database
+from database import get_connection, init_database
 from models.stock_monitor import monitor
 from utils.logging_config import setup_logging
 from views.ai_analysis import ai_bp
@@ -33,6 +35,13 @@ logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 app.config.from_object(Config)
+
+# 全站 CSRF 防护（2026-11-17，T-06）：Flask-WTF 早已在 requirements 里但从未启用，
+# 所有 POST 表单与 fetch 写操作都没有跨站请求伪造防护。启用后：
+# - 模板表单必须带 `{{ csrf_token() }}` 隐藏域（已逐模板补齐）；
+# - fetch 发 POST 必须带 `X-CSRFToken` 头（theme.js 统一从 meta 标签取）；
+# - GET / healthz 等只读端点不受影响（CSRFProtect 只校验写方法）。
+csrf = CSRFProtect(app)
 
 # 注册蓝图
 app.register_blueprint(auth_bp)
@@ -98,8 +107,9 @@ def bootstrap_database():
 
 bootstrap_database()
 
-# 白名单端点：不要求登录
-PUBLIC_ENDPOINTS = frozenset({'auth.login', 'auth.register', 'static'})
+# 白名单端点：不要求登录。healthz 是给容器 / K8s 探针用的只读端点，
+# 不能要求登录（探针没有会话），也不能被 CSRF 拦截（GET 不涉及）。
+PUBLIC_ENDPOINTS = frozenset({'auth.login', 'auth.register', 'static', 'healthz'})
 
 
 @app.before_request
@@ -113,6 +123,67 @@ def require_login():
 def index():
     """主页路由。"""
     return redirect(url_for('stock.stock_list'))
+
+
+@app.errorhandler(CSRFError)
+def csrf_error(error): 
+    """CSRF 校验失败：400 + 明确提示，不暴露内部细节。"""
+    logger.warning('CSRF 校验失败: %s %s', request.method, request.url)
+    return render_template(
+        'error.html',
+        error_message='请求校验失败',
+        error_description='页面可能已停留过久，请刷新后重试（CSRF 保护已启用）。',
+    ), 400
+
+
+@app.route('/healthz')
+def healthz():
+    """
+    健康检查（容器 / K8s 探针，2026-11-17）：**不要求登录**。
+
+    - 200：数据库可达且监控线程在跑；
+    - 503：任一核心项异常（数据库不可达 / 监控线程未运行）；
+    - 配置了 `HEALTHZ_TOKEN` 时必须带 `?token=` 或 `X-Health-Token` 头，
+      否则按 404 处理——不向未授权探测暴露端点存在性。
+    """
+    token_required = (Config.HEALTHZ_TOKEN or '').strip()
+    if token_required:
+        provided = (request.args.get('token') or request.headers.get('X-Health-Token') or '').strip()
+        if provided != token_required:
+            return render_template(
+                'error.html',
+                error_message='页面未找到',
+                error_description='您访问的页面不存在，请检查URL是否正确',
+            ), 404
+
+    checks = {}
+
+    # 数据库：真取一条连接执行 SELECT 1，而不是只看配置
+    try:
+        conn = get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute('SELECT 1')
+                cursor.fetchone()
+        finally:
+            conn.close()
+        checks['db'] = {'ok': True}
+    except Exception:
+        logger.exception('健康检查：数据库连接失败')
+        checks['db'] = {'ok': False, 'detail': 'database unreachable'}
+
+    # 监控线程：MONITOR_ENABLED=0 时不算故障（部署约定单实例关监控）
+    monitor_ok = bool(monitor.is_running) or not Config.MONITOR_ENABLED
+    checks['monitor'] = {'ok': monitor_ok,
+                         'detail': 'running' if monitor.is_running else 'stopped'}
+
+    healthy = all(item['ok'] for item in checks.values())
+    payload = {
+        'status': 'ok' if healthy else 'degraded',
+        'checks': checks,
+        'updated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+    }
+    return jsonify(payload), (200 if healthy else 503)
 
 
 @app.errorhandler(403)

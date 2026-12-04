@@ -119,7 +119,11 @@
             if (label) label.textContent = '同步中…';
             fetch(syncBtn.dataset.syncUrl, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Requested-With': 'fetch',
+                    'X-CSRFToken': (document.querySelector('meta[name="csrf-token"]') || {}).content || ''
+                },
             })
                 .then(resp => resp.json().then(data => ({ ok: resp.ok, data: data })))
                 .then(result => {

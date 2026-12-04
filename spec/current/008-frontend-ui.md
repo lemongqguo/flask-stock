@@ -1,6 +1,6 @@
 # 008 前端 UI（Frontend UI）
 
-**状态**：已实现（9 个页面全部落地，指标监控 / AI 分析 / 市场成交额见 [006](./006-stock-indicator.md) / [007](./007-ai-analysis.md) / [009](./009-market-turnover.md)）　|　**最后更新**：2026-11-12
+**状态**：已实现（9 个页面全部落地，指标监控 / AI 分析 / 市场成交额见 [006](./006-stock-indicator.md) / [007](./007-ai-analysis.md) / [009](./009-market-turnover.md)）　|　**最后更新**：2026-11-17
 
 **相关变更**：[2026-10-21 前端 UI 改版](../changes/2026-10-21-frontend-redesign.md)
 **设计稿**：`design-preview/`（纯静态预览，不参与构建）
@@ -130,6 +130,30 @@
   `disabled`——「保存参数」是纯写库操作，始终可点；② 报告必须展示免责声明，且**用本地常量而不是模型返回的文案**
   （模型可能漏写或改写）；③ 页面**绝不出现密钥明文**，只显示 `sk-***ab` 这类脱敏状态；
   ④ 缺失数据（无快照 / 无置信度 / 无价格）一律渲染「—」，不得渲染成 `0` / `0.00%`。
+- **「生成分析」必须给「思考中」反馈，且不能挡住页面（2026-11-17）**：推理型模型一跑 1~3 分钟，
+  整页 POST 干等只有标签页转圈，用户分不清是在等模型还是页面卡死。约定：点「生成分析」→
+  `theme.js initAiAnalyze()` 拦截 form submit 走 fetch，**空态卡片里**显示 `#ai-thinking`
+  「思考中...」（腾讯客户端式点阵呼吸动画 + "可以先去别的页面看看，完成后回到这里报告会自动展示"，
+  `#ai-empty-idle` 空闲文案与它互斥切换）；成功 `window.location` 落报告页，
+  失败在 `#ai-analyze-error` **行内提示**（不丢表单参数、不落 flash）。
+  四条硬约束：① **不做全屏浮层**——`position:fixed` 遮罩会挡住侧栏导航，分析期间必须能切换其它页面
+  （用户反馈后从全屏浮层改为卡片内思考态）；② 按钮**保留原生 `formaction` 整页 POST**，
+  无 JS 时行为不变（渐进增强）；③ 思考态与错误槽默认 `hidden`，CSS 必须写
+  `.ai-thinking[hidden] { display: none; }`（`display:flex` 会盖掉 UA 的 `[hidden]` 样式）；
+  ④ 只异步化「生成分析」一个入口（`event.submitter === btn` 判定），「保存参数」等其他 submit 不受影响。
+  见 [2026-11-17 生成分析异步化](../changes/2026-11-17-ai-analyze-async.md)。
+- **「追问」同样必须给「思考中」反馈，且不能挡住页面（2026-11-17，用户反馈"点了没反应"）**：
+  与「生成分析」同构。追问此前是原生整页 POST，标签页卡住等 AI 响应（网关 ReadTimeout 时等满 180s），
+  期间无任何即时反馈，观感就是"没反应"。约定：点发送 / 按 Enter → `theme.js initAskComposer()`
+  拦截 form submit（`event.submitter !== sendBtn` 的按钮放行——密钥面板两个连通测试按钮保持原生提交）
+  走 fetch，composer 的 hint 行显示 `#ai-ask-thinking`「思考中」点阵动画（复用 `.ai-thinking-dots`）；
+  成功 `window.location` 落定该条问答，失败在 `#ai-ask-error` 行内提示（**输入框里刚写的问题不丢**）。
+  四条硬约束：① 思考态放在 composer 内，**不做全屏浮层**，等待期间可切换其它页面；
+  ② form **保留原生 `method`/`action` 整页 POST**，无 JS 时行为不变（渐进增强）；
+  ③ `#ai-ask-thinking` 默认 `hidden`，CSS 必须写 `.ask-thinking[hidden] { display: none; }`
+  （`inline-flex` 会盖掉 UA 的 `[hidden]`）；④ Enter 用 `box.requestSubmit(sendBtn)` 与点击同路
+  （无参 `requestSubmit()` 的 submitter 为 null，会被 ④ 的精确拦截漏掉），老浏览器退回 `box.submit()`。
+  见 [2026-11-17 追问异步化](../changes/2026-11-17-ai-ask-async.md)。
 - **列表行内的快捷入口复用「吸收剩余宽度」的那一列**，不新增列：订单列表的「标的」列用
   `.cell-with-action`（`justify-content: space-between`）两端对齐，右端放 `.row-ai` 小按钮（默认 muted / 透明底，
   行 hover 提亮、自身 hover 转 violet）。入口一律是 **GET `<a>` 链接**，列表里不塞表单（避免误提交）；

@@ -23,6 +23,7 @@
 <form method="POST"
       action="{{ url_for('stock.edit_stock', id=stock.id) if form_action == 'edit' else url_for('stock.create_stock') }}"
       data-submit-once>
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 <div class="form-layout">
     <div>
         <!-- 1. 标的信息 -->
@@ -271,8 +272,28 @@
 
 {% block scripts %}
 {% if form_action == 'edit' and stock %}
-<!-- Chart.js 4.4.1（版本锁定，K 线图唯一外部依赖；加载失败时降级为文字提示） -->
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<!-- Chart.js 4.4.1（版本锁定，K 线图唯一外部依赖）
+     主用国内镜像 cdn.staticfile.org，失败自动回退 jsDelivr（海外/离线环境仍可用）；
+     动态注入不阻塞页面渲染，两个源都不可用时由下方脚本降级为文字提示。 -->
+<script>
+window.__chartJsReady = new Promise(function (resolve) {
+    var sources = [
+        'https://cdn.staticfile.org/Chart.js/4.4.1/chart.umd.min.js',
+        'https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js'
+    ];
+    (function load(i) {
+        if (i >= sources.length) { resolve(false); return; }
+        var el = document.createElement('script');
+        el.src = sources[i];
+        el.onload = function () {
+            if (typeof window.Chart !== 'undefined') { resolve(true); return; }
+            load(i + 1);
+        };
+        el.onerror = function () { load(i + 1); };
+        document.head.appendChild(el);
+    })(0);
+});
+</script>
 <script>
 /* 依赖模板变量注入的页面专属脚本（开发规范允许保留在 block scripts） */
 (function () {
@@ -374,21 +395,24 @@
     }
 
     document.addEventListener('DOMContentLoaded', function () {
-        if (typeof Chart === 'undefined') {
-            placeholder('Chart.js 4.4.1 未加载（离线或 CDN 不可达）<br>K 线图不可用，其余功能不受影响');
-            return;
-        }
-        fetch('/stock/api/kline/' + stockId)
-            .then(resp => resp.json())
-            .then(data => {
-                if (data.klines && data.klines.length > 0) {
-                    draw(data.klines);
-                    renderSignal(data.klines);
-                } else {
-                    placeholder('暂无 K 线数据<br>需先采集该标的的日线');
-                }
-            })
-            .catch(() => placeholder('K 线数据加载失败'));
+        // 等 Chart.js 加载/回退结束再判断，避免把"还在下载"误判成"CDN 不可达"
+        window.__chartJsReady.then(function (loaded) {
+            if (!loaded || typeof Chart === 'undefined') {
+                placeholder('Chart.js 4.4.1 未加载（离线或 CDN 不可达）<br>K 线图不可用，其余功能不受影响');
+                return;
+            }
+            fetch('/stock/api/kline/' + stockId)
+                .then(resp => resp.json())
+                .then(data => {
+                    if (data.klines && data.klines.length > 0) {
+                        draw(data.klines);
+                        renderSignal(data.klines);
+                    } else {
+                        placeholder('暂无 K 线数据<br>需先采集该标的的日线');
+                    }
+                })
+                .catch(() => placeholder('K 线数据加载失败'));
+        });
     });
 })();
 </script>

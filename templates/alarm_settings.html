@@ -84,6 +84,7 @@
 
         <!-- 价格告警 -->
         <form method="POST" action="{{ url_for('stock.alarm_settings') }}" data-body="price" class="{{ 'hidden' if active_tab != 'price' }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="stock_id" value="{{ stock.id }}">
             <input type="hidden" name="alarm_type" value="warehouse">
             <div class="panel" style="border-bottom:1px solid var(--border-soft)">
@@ -128,6 +129,7 @@
 
         <!-- PE 告警 -->
         <form method="POST" action="{{ url_for('stock.alarm_settings') }}" data-body="pe" class="{{ 'hidden' if active_tab != 'pe' }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="stock_id" value="{{ stock.id }}">
             <input type="hidden" name="alarm_type" value="pe">
             <div class="panel" style="border-bottom:1px solid var(--border-soft)">
@@ -166,6 +168,7 @@
 
         <!-- PB 告警 -->
         <form method="POST" action="{{ url_for('stock.alarm_settings') }}" data-body="pb" class="{{ 'hidden' if active_tab != 'pb' }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="stock_id" value="{{ stock.id }}">
             <input type="hidden" name="alarm_type" value="pb">
             <div class="panel" style="border-bottom:1px solid var(--border-soft)">
@@ -204,6 +207,7 @@
 
         <!-- 指标告警（006 指标监控）：留空 = 继承全局 IND_* 阈值 -->
         <form method="POST" action="{{ url_for('stock.alarm_settings') }}" data-body="indicator" class="{{ 'hidden' if active_tab != 'indicator' }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="stock_id" value="{{ stock.id }}">
             <input type="hidden" name="alarm_type" value="indicator">
             <div class="panel" style="border-bottom:1px solid var(--border-soft)">
@@ -392,7 +396,7 @@
         const response = await fetch(form.action, {
           method: 'POST',
           body: formData,
-          headers: { 'X-Requested-With': 'fetch' }
+          headers: Object.assign({ 'X-Requested-With': 'fetch' }, csrfHeader())
         });
 
         if (response.ok || response.redirected) {

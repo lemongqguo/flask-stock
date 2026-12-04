@@ -41,6 +41,13 @@ const SPRITE = `
   <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3Z"/><path d="M12 9v4M12 16h.01"/></symbol>
 </svg>`;
 
+/* ---------------- CSRF（Flask-WTF，T-06） ---------------- */
+/* 模板 <meta name="csrf-token"> 注入；本文件所有 POST fetch 统一带 X-CSRFToken 头 */
+function csrfHeader() {
+  const meta = document.querySelector('meta[name="csrf-token"]');
+  return meta ? { 'X-CSRFToken': meta.content } : {};
+}
+
 /* ---------------- 主题 ---------------- */
 const THEME_KEY = 'stock-ui-theme';
 
@@ -169,6 +176,82 @@ function initTextFilters() {
   });
 }
 
+/* ---------------- AI 生成分析：异步提交 + 「分析中」浮层（007，2026-11-17） ----------------
+   点击「生成分析」后不再整页 POST 干等：AI 响应可能要 1~3 分钟（推理型模型），
+   整页提交只有标签页转圈、失败回跳还会丢掉刚改的参数。这里拦截提交 →
+   浮层提示「分析中」→ fetch 异步请求（带 X-Requested-With: fetch，服务端返回 JSON）→
+   成功 window.location 落报告页（flash 成功提示原样展示）/ 失败行内报错、参数保留。
+   无 JS 时按钮退回原生 formaction 整页提交，功能不变（渐进增强）。 */
+function initAiAnalyze() {
+  const btn = document.querySelector('[data-ai-analyze]');
+  // 「思考中」就放在空态卡片里（借鉴腾讯客户端）：不弹全屏浮层，分析期间可以照常切换其它页面
+  const idle = document.getElementById('ai-empty-idle');
+  const thinking = document.getElementById('ai-thinking');
+  const errorBox = document.getElementById('ai-analyze-error');
+  const errorText = errorBox ? errorBox.querySelector('[data-ai-analyze-error-text]') : null;
+  if (!btn) return;
+  const form = btn.form;  // 按钮在表单外，靠 form="ai-params" 关联
+  if (!form) return;
+
+  function showError(message) {
+    if (errorText) errorText.textContent = message;
+    if (errorBox) errorBox.hidden = false;
+  }
+
+  function setThinking(on) {
+    // 空闲文案与「思考中」互斥：有报告可看时（没有空态卡片）两个引用都是 null，静默跳过
+    if (idle) idle.hidden = on;
+    if (thinking) thinking.hidden = !on;
+  }
+
+  function finish() {
+    setThinking(false);
+    btn.disabled = false;
+  }
+
+  function run() {
+    const action = btn.getAttribute('formaction') || form.getAttribute('action');
+    if (!action) return;
+    if (errorBox) errorBox.hidden = true;
+    setThinking(true);
+    btn.disabled = true;
+
+    fetch(action, {
+      method: 'POST',
+      headers: Object.assign({ 'X-Requested-With': 'fetch' }, csrfHeader()),
+      body: new FormData(form),
+    })
+      .then(resp => resp.json().catch(() => null).then(data => ({ resp, data })))
+      .then(({ resp, data }) => {
+        if (data && data.ok && data.redirect) {
+          window.location.href = data.redirect;  // 落地页带服务端 flash 成功提示
+          return;
+        }
+        finish();
+        // 会话过期会被 before_request 弹去登录页：fetch 跟着 302 走，拿到的是登录页 HTML
+        if (resp.redirected) {
+          showError('登录状态可能已过期，请刷新页面后重试。');
+          return;
+        }
+        showError((data && data.error) || ('请求失败（HTTP ' + resp.status + '），请稍后重试。'));
+      })
+      .catch(() => {
+        finish();
+        showError('网络异常，分析请求未完成，请检查连接后重试。');
+      });
+  }
+
+  // 监听 form 的 submit 而不是 button 的 click：输入框里按 Enter 也会走这里，
+  // 两条触发路径统一异步化。event.submitter 指明是哪个按钮——「保存参数」等
+  // 原生整页提交保持原样；老浏览器没有 submitter 时不猜，退回原生行为。
+  form.addEventListener('submit', (event) => {
+    if (!event.submitter || event.submitter !== btn) return;
+    event.preventDefault();
+    if (btn.disabled) return;
+    run();
+  });
+}
+
 /* ---------------- 防重复提交 ---------------- */
 function initSubmitOnce() {
   document.querySelectorAll('form[data-submit-once]').forEach(form => {
@@ -275,8 +358,20 @@ function initAskComposer() {
   if (!box) return;
 
   const input = box.querySelector('.ask-input');
+  // 服务端按「已就绪 + 有上一轮分析」静态渲染 disabled；异步期间禁用、失败后恢复原状
+  const inputWasDisabled = input ? input.disabled : false;
+  const sendBtn = box.querySelector('.ask-send');
+  const sendWasDisabled = sendBtn ? sendBtn.disabled : false;
+  const thinking = document.getElementById('ai-ask-thinking');
+  const errorBox = document.getElementById('ai-ask-error');
+  const errorText = errorBox ? errorBox.querySelector('[data-ai-ask-error-text]') : null;
+  const pendingCard = document.getElementById('ai-pending-ask');
+  const pendingQuestion = pendingCard ? pendingCard.querySelector('[data-ai-pending-question]') : null;
+  let grow = () => {};
+  let asking = false;
+
   if (input) {
-    const grow = () => {
+    grow = () => {
       input.style.height = 'auto';
       input.style.height = input.scrollHeight + 'px';
     };
@@ -285,7 +380,91 @@ function initAskComposer() {
     input.addEventListener('keydown', (event) => {
       if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
       event.preventDefault();
-      if (!input.disabled) box.requestSubmit();
+      if (!input.disabled) {
+        // 传 sendBtn 当 submitter：与点击同路走异步；老浏览器没有 requestSubmit 时
+        // 退回原生整页提交（渐进增强，只是等待期间没有「思考中」反馈）
+        if (typeof box.requestSubmit === 'function') box.requestSubmit(sendBtn);
+        else box.submit();
+      }
+    });
+  }
+
+  function showError(message) {
+    if (errorText) errorText.textContent = message;
+    if (errorBox) errorBox.hidden = false;
+  }
+
+  function setThinking(on) {
+    if (thinking) thinking.hidden = !on;
+    if (input) input.disabled = on || inputWasDisabled;
+    if (sendBtn) sendBtn.disabled = on || sendWasDisabled;
+  }
+
+  // 发送后先把问题放到上方报告卡片的待回答消息里，输入框立即清空；
+  // 成功后整页落到新问答卡片，失败再把问题收回输入框，用户可改后重发
+  function showPending(question) {
+    if (pendingCard && pendingQuestion) {
+      pendingQuestion.textContent = question;
+      pendingCard.hidden = false;
+    }
+    if (input) {
+      input.value = '';
+      grow();
+    }
+  }
+
+  function restoreQuestion(question, message) {
+    asking = false;
+    setThinking(false);
+    if (pendingCard) pendingCard.hidden = true;
+    if (input) {
+      input.value = question;
+      grow();
+      input.focus();
+    }
+    showError(message);
+  }
+
+  function run() {
+    if (asking) return;
+    const rawQuestion = input ? input.value : '';
+    const question = rawQuestion.trim();
+    if (!question) {
+      showError('先输入追问内容再发送');
+      return;
+    }
+    if (errorBox) errorBox.hidden = true;
+    // FormData 必须在清空输入框之前取，否则发出去的 question 会是空的
+    const body = new FormData(box);
+    asking = true;
+    showPending(question);
+    setThinking(true);
+    fetch(box.action, {
+      method: 'POST',
+      headers: Object.assign({ 'X-Requested-With': 'fetch' }, csrfHeader()),
+      body: body
+    })
+      .then(resp => resp.json().catch(() => null).then(data => ({ resp, data })))
+      .then(({ resp, data }) => {
+        if (data && data.ok && data.redirect) { window.location.href = data.redirect; return; }
+        if (resp.redirected) {
+          restoreQuestion(rawQuestion, '登录状态可能已过期，请刷新页面后重试。');
+          return;
+        }
+        restoreQuestion(rawQuestion, (data && data.error) || ('请求失败（HTTP ' + resp.status + '），请稍后重试。'));
+      })
+      .catch(() => restoreQuestion(rawQuestion, '网络异常，追问未完成，请检查连接后重试。'));
+  }
+
+  if (sendBtn) {
+    // 监听 form 的 submit 而不是 button 的 click：点击与 Enter 两条路径统一异步化。
+    // event.submitter 指明是哪个按钮——密钥面板里两个 formaction=/stock/ai/test 的
+    // 按钮（submitter 是它们自己）保持原生整页提交，不被拦截。
+    box.addEventListener('submit', (event) => {
+      if (event.submitter !== sendBtn) return;
+      event.preventDefault();
+      if (sendWasDisabled || sendBtn.disabled) return;
+      run();
     });
   }
 
@@ -401,7 +580,7 @@ function initRefreshQuotes() {
 
     fetch(btn.dataset.refreshUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+      headers: Object.assign({ 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' }, csrfHeader()),
       body: JSON.stringify({ ids: ids }),
     })
       .then(resp => (resp.ok ? resp.json() : null))
@@ -739,6 +918,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initStockPick();
   initSearchEnter();
   initSubmitOnce();
+  initAiAnalyze();
   initPerPageSelect();
   initChipFilters();
   initTextFilters();

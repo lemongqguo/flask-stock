@@ -301,6 +301,12 @@ class Config:
     # 告警冷却：同一订单同一告警类型在该秒数内不重复记录与重复发信
     ALARM_COOLDOWN_SECONDS = _get_int('ALARM_COOLDOWN_SECONDS', 14400)
     ALARM_MAIL_ENABLED = _get_bool('ALARM_MAIL_ENABLED', True)
+    # 告警邮件补发（2026-11-17）：pending / failed 的告警定期重试发送。
+    # skipped（通知偏好关闭 / 总开关关闭 / 无收件人）是**有意跳过**，不补发。
+    ALARM_RETRY_ENABLED = _get_bool('ALARM_RETRY_ENABLED', True)
+    ALARM_RETRY_INTERVAL = _get_int('ALARM_RETRY_INTERVAL', 1800)        # 补发扫描间隔秒数
+    ALARM_RETRY_WINDOW_HOURS = _get_int('ALARM_RETRY_WINDOW_HOURS', 24)  # 只补发最近 N 小时的
+    ALARM_RETRY_BATCH = _get_int('ALARM_RETRY_BATCH', 20)                # 单轮最多补发条数
     # 每日汇总邮件的发送时间点（本地时间 HH:MM）；开关在「账户设置 → 告警通知」
     DAILY_SUMMARY_TIME = _normalize_hhmm(_get_str('DAILY_SUMMARY_TIME', '08:30'), '08:30')
 
@@ -328,10 +334,14 @@ class Config:
     AI_MODELS = _get_str('AI_MODELS')
     AI_API_KEY = _get_str('AI_API_KEY')
     AI_API_STYLE = _get_str('AI_API_STYLE', 'responses')  # responses | chat，兼容两类 OpenAI 风格
-    AI_TEMPERATURE = _get_float('AI_TEMPERATURE', 0.6)
+    # 默认温度调低：同一份数据两次分析要尽量给出同一结论，0.6 会让评级来回跳
+    AI_TEMPERATURE = _get_float('AI_TEMPERATURE', 0.3)
     AI_MAX_TOKENS = _get_int('AI_MAX_TOKENS', 1200)
     AI_MONTHLY_LIMIT = _get_int('AI_MONTHLY_LIMIT', 200)   # 月度调用上限，达限拒绝而不是静默失败
     AI_TIMEOUT = _get_int('AI_TIMEOUT', 60)                # 外部调用超时（秒），必传
+    # 数据新鲜度：超过 WARN 天在提示词里告知并扣可信度；超过 MAX 天直接拒绝分析
+    AI_DATA_WARN_DAYS = _get_int('AI_DATA_WARN_DAYS', 3)
+    AI_DATA_MAX_AGE_DAYS = _get_int('AI_DATA_MAX_AGE_DAYS', 10)
 
     # --- 市场成交额（009）---
     # 页面「同步数据」按钮的冷却秒数（进程内存判定，单进程部署有效，见 ADR-006）
@@ -339,6 +349,23 @@ class Config:
     # 监控线程自动同步（增量）：开关与间隔秒数（默认 3 小时；空库跳过、失败也计间隔，见 ADR-008）
     TURNOVER_AUTO_SYNC_ENABLED = _get_bool('TURNOVER_AUTO_SYNC_ENABLED', True)
     TURNOVER_AUTO_SYNC_INTERVAL = _get_int('TURNOVER_AUTO_SYNC_INTERVAL', 10800)
+
+    # --- 健康检查（2026-11-17）---
+    # /healthz 探针令牌：留空表示不设防（内网/容器网络内可直接探活）；
+    # 设置后必须带 ?token= 或 X-Health-Token 头，否则返回 404（不暴露端点存在性）
+    HEALTHZ_TOKEN = _get_str('HEALTHZ_TOKEN')
+
+    # --- 行情降级源（2026-11-17）---
+    # 雪球不可用（无 Token / 退避中 / 请求失败）时，按 QUOTE_FALLBACK_ORDER 顺序
+    # 降级到腾讯 / 东财行情接口，保证价格/PE/PB 告警链路不断。
+    # 顺序可调：'tencent,eastmoney'（默认，腾讯额外提供 52 周高低）或 'eastmoney,tencent'。
+    QUOTE_FALLBACK_ENABLED = _get_bool('QUOTE_FALLBACK_ENABLED', True)
+    QUOTE_FALLBACK_ORDER = _get_str('QUOTE_FALLBACK_ORDER', 'tencent,eastmoney')
+    # 同一代码两次降级请求的最小间隔（秒）：降级路径不走雪球节流，必须单独限频，
+    # 否则交易时段轮间隔为 0 时会把公共接口打爆
+    QUOTE_FALLBACK_MIN_INTERVAL = _get_float('QUOTE_FALLBACK_MIN_INTERVAL', 30.0)
+    # 单个降级源连续失败后的冷却秒数（秒）：避免对一个挂掉的端点反复重试
+    QUOTE_FALLBACK_BACKOFF_SECONDS = _get_int('QUOTE_FALLBACK_BACKOFF_SECONDS', 300)
 
 
 class XueqiuToken:

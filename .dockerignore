@@ -10,3 +10,6 @@ __pycache__/
 logs/
 .pytest_cache/
 Dockerfile
+.gitignore
+.dockerignore
+

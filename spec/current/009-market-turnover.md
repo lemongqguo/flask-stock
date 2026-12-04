@@ -57,9 +57,10 @@
   或页面「同步数据」按钮（`POST /stock/market/api/sync`，冷却 `TURNOVER_SYNC_COOLDOWN` 默认 60s，失败也计入冷却）。
   **库非空走增量、库空走全量**；`--full` 强制全量校准（建议每月一次，收敛窗口外的历史修正）。
   同步 summary 带 `mode: incremental/full`。
-- **自动同步（2026-11-13 起）**：监控线程 `_maybe_sync_turnover()` 默认每 3h 一次
-  （`TURNOVER_AUTO_SYNC_ENABLED` / `TURNOVER_AUTO_SYNC_INTERVAL`），走增量；**空库跳过**
+- **自动同步（2026-11-13 起；2026-11-20 从监控主循环解耦为独立线程）**：独立线程
+  `_turnover_sync_loop()` 按 `TURNOVER_AUTO_SYNC_INTERVAL`（默认 3h）调用 `_maybe_sync_turnover()`，走增量；**空库跳过**
   （历史全量应 CSV 导入或手动同步，防无人值守口径污染）；失败也计间隔；详见 [004 §3.2](./004-monitor-service.md)。
+  独立成线程的原因：主循环一轮要处理全部活跃订单（30 分钟以上），短间隔挂在里面永远兑现不了。
 - **备源 60 日写入保护（仅全量路径）**：腾讯早年历史与东财口径差异大（2026-11-12 全量比对：早年 9267 处差异，
   近 60 个交易日除当日盘中快照外零差异）——**全量 + 库非空 + 腾讯源时只 upsert 最近 60 个交易日**，
   更早数据不动；库为空时备源可全量写入（口径风险在页面与文档注明）。
@@ -122,8 +123,8 @@
 4. 页面 hero / 指标卡 / 走势图全部来自数据库；缺失值显示「—」；空态显示入库指引。
 5. `python -m unittest tests.test_market_turnover -v` 全部通过（47 用例）。
 6. `python -m unittest tests.test_shell_layout -v` 全部通过（4 用例：侧栏四组折叠控件 / 多按钮同步 / 全宽平铺 / 图表撑满）。
-7. `python -m unittest tests.test_turnover_auto_sync -v` 全部通过（10 用例：开关 / 到点 / 空库守护 / 失败也计间隔 / 间隔下限 / 非法间隔回落默认 / 退避前调用契约）。
-8. 监控线程每 `TURNOVER_AUTO_SYNC_INTERVAL` 秒自动增量同步一次；空库跳过并日志提示；失败不中断主循环。
+7. `python -m unittest tests.test_turnover_auto_sync -v` 全部通过（10 用例：开关 / 到点 / 空库守护 / 失败也计间隔 / 间隔下限 / 非法间隔回落默认 / 独立线程契约）。
+8. 独立同步线程每 `TURNOVER_AUTO_SYNC_INTERVAL` 秒自动增量同步一次；空库跳过并日志提示；失败不中断。
 9. `python -m unittest tests.test_market_turnover_chart -v` 全部通过（10 用例：图例在 x 轴下 / 四项齐全 /
    分量线细于主线 / null 断笔 / Y 轴含可见分量 / 双主题色变量 / 图例 button 可点击 / 点击切换 handler /
    隐藏系列过滤与全隐藏兜底 / is-off 样式）。

@@ -53,6 +53,7 @@
 
         <!-- 个人资料 + 告警通知（一个表单一次保存） -->
         <form method="POST" action="{{ url_for('auth.profile') }}" data-submit-once>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div style="padding:20px">
                 {% if pref_owner %}
                 <div class="hint-inline warn" style="margin:0 0 16px">
@@ -128,6 +129,7 @@
         <div id="password" style="border-top:1px solid var(--border-soft);padding:20px">
             <div class="section-title" style="margin-top:0">修改密码</div>
             <form method="POST" action="{{ url_for('auth.change_password') }}" data-submit-once>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <div class="grid-3">
                     <div class="field">
                         <label>当前密码</label>

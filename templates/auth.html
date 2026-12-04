@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>{{ '注册' if active_tab == 'register' else '登录' }} - 股池监控台</title>
     <link rel="icon" href="/static/favicon.ico" type="image/x-icon">
     <link href="{{ static_url('css/theme.css') }}" rel="stylesheet">
@@ -77,6 +78,7 @@
             <!-- 登录 -->
             <form method="POST" action="{{ url_for('auth.login') }}" data-auth-panel="login"
                   class="{{ 'hidden' if active_tab == 'register' }}" data-submit-once>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <div class="auth-title">欢迎回来</div>
                 <div class="auth-desc">输入用户名与密码进入监控台</div>
                 <div class="field" style="margin-bottom:14px">
@@ -95,6 +97,7 @@
             <!-- 注册 -->
             <form method="POST" action="{{ url_for('auth.register') }}" data-auth-panel="register"
                   class="{{ 'hidden' if active_tab != 'register' }}" data-submit-once>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <div class="auth-title">创建账号</div>
                 <div class="auth-desc">注册后即可添加监控标的</div>
                 <div class="field" style="margin-bottom:14px">

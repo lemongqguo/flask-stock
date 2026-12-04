@@ -4,7 +4,7 @@
 > 每一份 `current/` 规格被修改，必须回到本文件更新对应条目的状态。两者不一致视为维护事故。
 > 更新时机与格式要求见 [rules/spec-maintenance.md](./rules/spec-maintenance.md)。
 
-**最后更新**：2026-11-13　|　**当前基线**：`v1.5.0`
+**最后更新**：2026-11-17　|　**当前基线**：`v1.5.0`
 
 ---
 
@@ -13,16 +13,50 @@
 | 指标 | 数值 |
 | --- | --- |
 | 功能规格总数 | 9（**9 已实现**） |
-| 待归档变更 | 15（006 指标监控：待人工确认 UI 与真实雪球采集周期；**007 AI 页改版一**；**订单列表 AI 快捷入口**；**007 AI 页改版二（搜索式工作台）**：均待人工确认观感；**AI_MODEL 支持清单**：待人工确认下拉；**006 指标告警改四项 AND 组合触发**：待真实环境验证；**006 指标页 AI 快捷入口**、**006 指标页分页 + AI 入口换配色**：待人工确认观感；**004 收盘后照常采集**：待观察真实收盘后日志；**009 市场成交额**：待 CSV 导入执行 + 页面观感人工确认；**009 市场成交额看板改版**：待人工确认观感；**008/009 壳层布局反馈（四组折叠 + 平铺自适应）**：待人工确认观感；**009 成交额增量同步 + 监控自动同步**：待真实环境观察 3h 周期；**009 成交额走势图分量线 + 轴下图例**：待人工确认观感；**009 成交额图例点击隐藏**：待人工确认观感） |
+| 待归档变更 | 19（006 指标监控：待人工确认 UI 与真实雪球采集周期；**007 AI 页改版一**；**订单列表 AI 快捷入口**；**007 AI 页改版二（搜索式工作台）**：均待人工确认观感；**AI_MODEL 支持清单**：待人工确认下拉；**006 指标告警改四项 AND 组合触发**：待真实环境验证；**006 指标页 AI 快捷入口**、**006 指标页分页 + AI 入口换配色**：待人工确认观感；**004 收盘后照常采集**：待观察真实收盘后日志；**009 市场成交额**：待 CSV 导入执行 + 页面观感人工确认；**009 市场成交额看板改版**：待人工确认观感；**008/009 壳层布局反馈（四组折叠 + 平铺自适应）**：待人工确认观感；**009 成交额增量同步 + 监控自动同步**：待真实环境观察 3h 周期；**009 成交额走势图分量线 + 轴下图例**：待人工确认观感；**009 成交额图例点击隐藏**：待人工确认观感；**2026-11-17 安全加固批次（CSRF / healthz / 告警邮件补发 / 行情降级 / AI 告警上下文）**：待真实环境观察补发一轮与降级切换；**2026-11-17 「生成分析」异步化**：待真实环境观察一次完整异步分析；**2026-11-17 维度新增「量化角度」**：待真实环境观察一次勾选分析；**2026-11-17 追问异步化**：待真实环境观察一次完整异步追问） |
 | 已闭环缺陷 | 16（D-01 ~ D-16） |
-| 未闭环待办 | 9（T-01 ~ T-09，P1: 3 / P2: 6）；T-12 已于 2026-10-22 验证闭环 |
-| 自动化测试 | 705 个用例（667 + 009 增量同步新增 18 + 监控自动同步新增 10 + 走势图契约新增 10，标准库 `unittest`）。运行方式：`./stockvenv/bin/python tests/run_all.py`（Windows：`stockvenv\Scripts\python.exe`）；**必须用项目自带的虚拟环境**（Python 3.12 + numpy 2.5.4 + pandas 3.1.0，已与 `requirements.txt` 对齐）。本机 `.env` 的 `FLASK_DEBUG=1` 会让 `test_no_debug_by_default` 失败（`FLASK_DEBUG=0` 时全通过），非代码缺陷 |
+| 未闭环待办 | 11（T-01 ~ T-05、T-07 ~ T-11、T-14，P1: 4 / P2: 7）；**T-06（CSRF）已于 2026-11-17 闭环**；T-12 已于 2026-10-22 验证闭环 |
+| 自动化测试 | 174 个用例（009 系列 71 + 2026-11-17 加固批次新增 75 + 生成分析异步化新增 12 + 量化角度维度新增 5 + 追问异步化新增 11，标准库 `unittest`）。运行方式：`./stockvenv/bin/python tests/run_all.py`（等价 `python -m unittest discover -s tests -t .`；Windows：`stockvenv\Scripts\python.exe`）；**必须用项目自带的虚拟环境**（Python 3.12 + numpy 2.5.4 + pandas 3.1.0，已与 `requirements.txt` 对齐）。本机 `.env` 的 `FLASK_DEBUG=1` 会让 `test_no_debug_by_default` 失败（`FLASK_DEBUG=0` 时全通过），非代码缺陷 |
 
 > **归档规则**：变更记录置为「已合入」后移入 `archive/changes/`。007 首次交付已于 2026-10-22 完成真实模型调用验证并归档；
 > 006（待真实雪球周期）与 007 改版（待人工确认三栏观感）暂留 `changes/`。
 
 **整体阶段**：M1~M4 的主要缺陷已闭环，进入"补长尾 + 建 CI"阶段。
-**本轮进度（2026-11-13）**：完成**009 成交额增量同步 + 监控线程自动同步**（[ADR-008](./decisions/008-turnover-incremental-and-auto-sync.md)）——
+**本轮进度（2026-11-17）**：完成**安全与可靠性加固批次**（[变更](./changes/2026-11-17-security-hardening.md)，用户指定顺序）：
+① **P0-1 全站 CSRF 防护**（T-06 闭环）——启用 Flask-WTF `CSRFProtect`，6 个模板 13 个 POST 表单补 `csrf_token` 隐藏域，
+base/auth 补 `<meta name="csrf-token">`，theme.js 新增 `csrfHeader()` 统一为 POST fetch 带 `X-CSRFToken`；校验失败 400 + 明确提示；
+② **P1-1 `/healthz` 健康检查**——公开只读端点（豁免登录拦截白名单），真取连接 `SELECT 1` + 监控线程两项判定 200/503，
+`HEALTHZ_TOKEN` 可选令牌门（缺 token 按 404 不暴露存在性）；
+③ **P1-2 告警邮件失败补发**——监控线程每 30 分钟扫 `pending`/`failed`，主题带【补发】前缀；成败都计间隔防重试风暴，
+`skipped` 不回写、总开关关闭一行都不查（防 failed 被改成 skipped 补不回来）；
+④ **第四批 行情源降级**——新模块 `utils/quote_fallback.py`（东财 / 腾讯公开快照，字段实测对齐），雪球四条失败路径全部接线，
+按 `QUOTE_FALLBACK_ORDER` 降级；网络异常按源退避、解析失败不退避（防坏代码连坐）、每股代码最小间隔；
+⑤ **第四批 AI 告警上下文**——新增第五引用范围 `alarm`（近 5 条系统告警，默认不含），提示词渲染「近期系统告警」区域，
+`PROMPT_VERSION` 升至 `ai-007-v2`。
+新增 5 个测试模块 75 例 + `tests/run_all.py` 总入口，全量 146 例通过。
+同日追加**「生成分析」异步化**（[变更](./changes/2026-11-17-ai-analyze-async.md)，用户反馈"点生成分析后网页一直转圈圈"）：
+线上 AI 调用持续 60s 读超时（`qwen3.5-plus` 推理型模型输出 3k+ tokens，60s 不够）——`.env` `AI_TIMEOUT` 调到 180
+（代码默认值仍 60，`.env.example` 注释同步）；「生成分析」不再整页 POST 干等：fetch 异步提交（`X-Requested-With: fetch`）
++ 空态卡片内「思考中...」（腾讯客户端式点阵呼吸动画，**不弹全屏浮层**——首版全屏遮罩经用户反馈会挡住导航、
+分析期间无法切换其它页面，改为放进 `.ai-empty` 卡片，`#ai-empty-idle` 与 `#ai-thinking` 互斥切换），
+成功 `window.location` 落报告页（flash 照常），失败**行内提示**且不丢用户刚改的表单参数；
+服务端 `_wants_json()` / `_fail()` 按请求头分流 JSON / flash+redirect，**按钮保留原生 formaction**（无 JS 渐进增强）；
+新增 `tests/test_ai_analyze_async.py` 12 例，全量 158 例通过。
+同日晚些追加**分析维度「量化角度」**（[变更](./changes/2026-11-17-ai-dimension-quantitative.md)，用户要求"再加一个量化角度"）：
+`DIMENSIONS` 白名单新增第六项 `quantitative`（置于 position 后 risk 前：原始数据 → 加工 → 综合 → 风险），
+**不引入新数据源**——把已组装的估值偏离、5/20 日涨跌、52 周位置、相对强弱加权综合成可比较评分
+（守住 §3.3「每维度必须有本地数据支撑」硬约束）；`DIMENSION_DESCS` / `DIM_ICONS`（复用 `i-chart`）同步补齐，
+模板复选框与提示词注入零改动自动生效；老用户存过的维度配置**不会**自动多出新键（最小惊讶）；
+新增 `tests/test_ai_dimension_quantitative.py` 5 例（含"三维度表键集合对齐"防腐化断言），全量 163 例通过。
+**同日稍晚：追问异步化**（[变更](./changes/2026-11-17-ai-ask-async.md)，用户反馈追问"点了没反应"）。
+排查结论：服务端路由实测正常（test client POST 302 成功），真相是① 追问没跟上 analyze 的异步化——
+原生整页 POST 让标签页卡住等 AI 响应（无即时反馈，观感=没反应）；② 网关侧 `api.agicto.cn` 的
+qwen3.5-plus 当日两次 ReadTimeout（60s / 180s，见日志）。修复只做前端：`initAskComposer()` 改 fetch
+（Enter 用 `requestSubmit(sendBtn)` 与点击同路，密钥面板两个连通测试按钮按 submitter 放行不拦），
+composer hint 行显示「思考中」点阵（复用 `.ai-thinking-dots`），失败行内提示且输入不丢；
+服务端复用 `_fail()` / `_wants_json()` 分流。新增 `tests/test_ai_ask_async.py` 11 例，全量 174 例通过。
+**注意**：异步化不解决网关慢——继续超时属环境问题（换模型实测或检查密钥额度）。
+**上一轮进度（2026-11-13）**：完成**009 成交额增量同步 + 监控线程自动同步**（[ADR-008](./decisions/008-turnover-incremental-and-auto-sync.md)）——
 同步由「每次全量」改为「库非空走增量」（东财动态 beg / 北证 lmt / 腾讯 count 单页，通常只取最近约 60 个交易日；
 库空 / 超 100 自然日 / CLI `--full` 才全量，全量备源 60 日保护不变）；新增 `validate_recent` 增量校验分流；
 监控线程 `_maybe_sync_turnover()` 默认每 3h 自动增量同步（失败也计间隔、空库跳过、调用点在雪球退避前），
@@ -57,7 +91,7 @@
 
 | 模块 | 状态 | 关联规格 | 实现位置 | 备注 |
 | --- | --- | --- | --- | --- |
-| 用户注册/登录/登出 | 已实现 | [001](./current/001-user-auth.md) | `views/auth.py`、`models/user.py` | 服务端强制密码 ≥ 6 位；登录写入 `session['role']`；仍无 CSRF（T-06） |
+| 用户注册/登录/登出 | 已实现 | [001](./current/001-user-auth.md) | `views/auth.py`、`models/user.py` | 服务端强制密码 ≥ 6 位；登录写入 `session['role']`；**2026-11-17 起全站 CSRF 防护（T-06 闭环）** |
 | 个人资料 / 修改密码 | 已实现 | [001](./current/001-user-auth.md) | `views/auth.py`、`models/user.py`、`models/account_settings.py` | 已下沉为 `User.update_password()`；资料可写（手机号 / 默认基准指数 / 通知偏好） |
 | 登录拦截（全局 + 装饰器） | 已实现 | [001](./current/001-user-auth.md) | `app.py`、`utils/decorators.py` | 双重校验；死装饰器已删除 |
 | 订单列表（分页/搜索） | 已实现 | [002](./current/002-stock-order.md) | `views/stock_orders.py`、`models/base.py` | 裸 `WHERE` 隐患已修（D-07） |
@@ -67,9 +101,9 @@
 | 告警历史查询 | 已实现 | [003](./current/003-alarm-thresholds.md) | `views/stock_orders.py`、`database.py` | 已补 `alarm_time` 索引（D-09）；**2026-10-26 起按订单归属过滤** |
 | **多用户数据隔离（订单归属 / 可见性 / 越权拦截）** | 已实现（2026-10-26 新增） | [001](./current/001-user-auth.md)、[002](./current/002-stock-order.md) | `utils/access.py`（唯一判定入口）、`database.py`（迁移）、`views/stock_orders.py`、`views/ai_analysis.py`、`models/stock_master.py`、`models/stock_alarm.py`、`models/stock_monitor.py` | `stock_master.user_id` + `users.role`；唯一键改 `UNIQUE(user_id, stock_code)`；监控本轮结果按代码共享；告警邮件按归属人发；[ADR-005](./decisions/005-per-user-stock-code-uniqueness.md) |
 | **管理员角色与谋求方式** | 已实现（2026-10-26 新增） | [001](./current/001-user-auth.md) | `models/user.py`、`database.py`、`app.py` | 首个注册用户自动 admin；`flask set-admin <username>`；角色写 session，**变更后需重新登录** |
-| 后台监控线程 | 已实现 | [004](./current/004-monitor-service.md) | `models/stock_monitor.py`、`utils/trading_time.py` | 线程唯一、交易时段降频、可中断休眠；无运行时控制面（T-05） |
-| 行情/PE/PB 回写 | 已实现 | [004](./current/004-monitor-service.md) | `models/stock_monitor.py` | 分步 try/except + 错误计数 |
-| 邮件告警通知 | 已实现 | [004](./current/004-monitor-service.md) | `utils/mail_sender.py`、`config.py` | 收件人前置校验 + 超时 + 开关 |
+| 后台监控线程 | 已实现 | [004](./current/004-monitor-service.md) | `models/stock_monitor.py`、`utils/trading_time.py` | 线程唯一、交易时段降频、可中断休眠；无运行时控制面（T-05）；**2026-11-17 起含告警邮件补发轮与雪球降级链路** |
+| 行情/PE/PB 回写 | 已实现 | [004](./current/004-monitor-service.md) | `models/stock_monitor.py`、`utils/quote_fallback.py` | 分步 try/except + 错误计数；**雪球四条失败路径降级到东财 / 腾讯公开快照（2026-11-17）** |
+| 邮件告警通知 | 已实现 | [004](./current/004-monitor-service.md) | `utils/mail_sender.py`、`config.py`、`models/stock_alarm.py` | 收件人前置校验 + 超时 + 开关；**2026-11-17 起 pending / failed 按归属人补发（`list_unsent` + `_maybe_retry_alarm_mails`）** |
 | 配置与凭据管理 | 已实现 | [004](./current/004-monitor-service.md) | `config.py`、`.env.example` | 环境变量 + 启动自检 fail-fast |
 | 日志 | 已实现 | [004](./current/004-monitor-service.md) | `utils/logging_config.py` | 控制台 + 轮转文件（始终落盘）；**2026-10-27 起**支持 `LOG_LEVEL` / `LOG_DIR` / `LOG_TO_FILE` / `LOG_STREAM`，目录改项目根绝对路径，控制台动态解析 stdout（适配 gunicorn `--capture-output`） |
 | gunicorn 部署适配 | 已实现（2026-10-27 新增） | [004](./current/004-monitor-service.md) | `gunicorn.conf.py`、`app.prepare_runtime()`、`start.sh`、`Dockerfile` | 强制 `workers=1` + gthread；`post_fork` 起监控、`worker_exit` 停监控；日志打到终端；[变更](./changes/2026-10-27-gunicorn-deployment.md) |
@@ -77,7 +111,7 @@
 | MA 均线计算与金叉/死叉 | 已实现 | [005](./current/005-kline-signal.md) | `models/stock_kline.py` | NaN 兜底；MA10 仅展示 |
 | 告警类型字段（类型/子类型/档位/通知状态） | 已实现 | [003](./current/003-alarm-thresholds.md) | `database.py`、`models/stock_alarm.py`、`models/base.py`、`utils/alarm_rules.py` | 存量回填 1590 条，零 unknown；[变更](./changes/2026-10-21-alarm-type-fields.md) |
 | 指标监控（52 周 / 相对强弱） | 已实现（批次一 + 二 + **组合触发**） | [006](./current/006-stock-indicator.md) | `models/stock_indicator.py`、`utils/indicator_rules.py`（`is_combo_hit`）、`models/stock_monitor.py`、`templates/indicator_list.html`、`templates/recent_alarms.html` | 三表 + 判定 + 采集 + 24h 冷却告警 + `/indicator` 页面 + 告警设置「指标告警」页签；**2026-10-23 起四条 AND 才有告警**（单条 `combo`，一条邮件列四项），页面只显示组合结论；[批次一 / 二变更](./changes/2026-10-21-stock-indicator.md)、[组合触发变更](./changes/2026-10-23-indicator-combo.md)、[ADR-004](./decisions/004-indicator-combo-semantics.md) |
-| AI 个股分析 | 已实现（含 10-22 两轮页面改版） | [007](./current/007-ai-analysis.md) | `views/ai_analysis.py`、`utils/ai_client.py`、`utils/ai_prompt.py`、`models/stock_ai.py`、`templates/ai_analysis.html`、`static/js/theme.js` | **搜索式工作台**（hero 搜索框 + 标的条 / 报告 / 参数 + 快照 + 历史）+ 服务端标的搜索 `/stock/ai/api/search` + 分析 / 追问 / 连通测试；**不再铺全量标的列表**；模型选择与 5 个分析维度可配可落库；密钥仅走环境变量；[首次变更](./archive/changes/2026-10-21-ai-analysis.md) / [改版一](./changes/2026-10-22-ai-analysis-ui.md) / [改版二](./changes/2026-10-22-ai-analysis-workspace.md) |
+| AI 个股分析 | 已实现（含 10-22 两轮页面改版） | [007](./current/007-ai-analysis.md) | `views/ai_analysis.py`、`utils/ai_client.py`、`utils/ai_prompt.py`、`models/stock_ai.py`、`templates/ai_analysis.html`、`static/js/theme.js` | **搜索式工作台**（hero 搜索框 + 标的条 / 报告 / 参数 + 快照 + 历史）+ 服务端标的搜索 `/stock/ai/api/search` + 分析 / 追问 / 连通测试；**不再铺全量标的列表**；模型选择与 5 个分析维度可配可落库；密钥仅走环境变量；**2026-11-17 起引用范围新增「告警」**（近 5 条系统告警，默认不含）；**同日「生成分析」异步化**（fetch + 分析中浮层 + 失败行内提示，`AI_TIMEOUT` 调 180）；**同日分析维度新增「量化角度」**（第六维度，多因子综合评分）；**同日追问异步化**（fetch + composer 内「思考中」点阵 + 失败行内提示不丢输入，Enter 与点击同路）；[首次变更](./archive/changes/2026-10-21-ai-analysis.md) / [改版一](./changes/2026-10-22-ai-analysis-ui.md) / [改版二](./changes/2026-10-22-ai-analysis-workspace.md) |
 | 前端 UI（双主题 / 去 Bootstrap） | 已实现 | [008](./current/008-frontend-ui.md) | `templates/`、`static/` | 指标监控 / AI 分析 / 市场成交额页随 006/007/009；侧栏分「交易 / 行情 / 监控 / 系统」四组（2026-11-12 起），四组标题行各一个折叠控件（同日反馈），指标监控带近 24h 指标告警徽标；[底座变更](./changes/2026-10-21-frontend-redesign.md)、[侧栏分组](./archive/changes/2026-10-23-sidebar-groups.md) |
 | K 线数据 API + 前端图表 | 已实现 | [005](./current/005-kline-signal.md) | `views/stock_orders.py`、`templates/stock_order_form.html` | Chart.js 已锁定 4.4.1 |
 | **市场成交额（沪深北每日成交额入库 + 行情页）** | 已实现（2026-11-12 新增） | [009](./current/009-market-turnover.md) | `utils/turnover_source.py`、`models/market_turnover.py`、`views/market.py`、`templates/market_turnover.html`、`database.py`、`models/stock_monitor.py`（自动同步挂钩） | 东财主源 + 腾讯备源（auto 降级），备源 60 日保护；`flask import-turnover` / `sync-turnover`；页面只读库 + 同步冷却 60s；用户已自行同步腾讯全量（8807 行），CSV 导入等指令；同日按用户模板看板改版（hero + 自绘 canvas + 六档区间 + 缩放/平移/悬停 + 60s 自动刷新 + 平铺自适应），D-16 主题重绘延续；[ADR-006](./decisions/006-turnover-source-and-caliber.md)、[ADR-007](./decisions/007-turnover-dashboard-self-drawn-canvas.md)；**2026-11-13 增量同步 + 监控自动同步（默认 3h）**：库非空增量 / 库空全量 / `--full` 校准，[ADR-008](./decisions/008-turnover-incremental-and-auto-sync.md) |
@@ -117,7 +151,7 @@
 | T-03 | P1 | 仓库尚未 `git init`；历史明文凭据需在服务端轮换 | 全局 | 待办 |
 | T-04 | P2 | 交易日历为"周一至周五"近似，未接法定节假日 | [004](./current/004-monitor-service.md) | 待办 |
 | T-05 | P2 | 监控无运行时控制面（页面启停 / 健康度） | [004](./current/004-monitor-service.md) | 待办 |
-| T-06 | P2 | 无 CSRF 防护（Flask-WTF 已引入未启用） | [001](./current/001-user-auth.md) | 待办 |
+| T-06 | P2 | 无 CSRF 防护（Flask-WTF 已引入未启用） | [001](./current/001-user-auth.md) | **已闭环**（2026-11-17：全站启用 + 模板/fetch 补齐 + 10 个契约/行为用例；见[变更](./changes/2026-11-17-security-hardening.md)） |
 | T-07 | P2 | 负 PE 会命中 PE 档位，是否过滤待产品决策 | [003](./current/003-alarm-thresholds.md) | 待办 |
 | T-08 | P2 | 历史 K 线的 MA5/MA10/MA30 未回填（stock_id=1：147 条仅 36 条有值），K 线图前段无均线 | [005](./current/005-kline-signal.md) | 待办 |
 | T-09 | P2 | 告警历史「冷却拦截」数无法统计——被冷却拦截的告警不落库，无数据可算 | [003](./current/003-alarm-thresholds.md) | 待办 |
@@ -189,7 +223,11 @@
 | 2026-11-12 | **市场成交额**：新表 `market_daily_turnover`（沪深北三市 + 合计，亿元 DECIMAL(18,4)，`trade_date` 唯一键幂等 upsert）；数据源复用 example 逻辑（东财 push2his 主源 + 腾讯 newfqkline 备源，auto 降级，urllib 无新依赖）；备源 60 日写入保护；`/stock/market/` 页面（4 KPI + Chart.js 走势图区间×视图 + 最近 20 日明细 + 同步按钮冷却 60s）+ 侧栏「行情」大项；`flask import-turnover` / `sync-turnover` CLI；真实库 + 真实腾讯接口验证 25/25 通过（东财本机不可达走降级；CSV 与腾讯全量比对：近 60 交易日除当日盘中快照外零差异），验证后表还原为空；新增 25 个用例（累计 659）；**CSV 未导入，等用户指令** | [009](./current/009-market-turnover.md)、[008](./current/008-frontend-ui.md) | [2026-11-12 市场成交额](./changes/2026-11-12-market-turnover.md) / [ADR-006](./decisions/006-turnover-source-and-caliber.md) |
 | 2026-11-13 | **成交额增量同步 + 监控线程自动同步**：同步改智能模式（库非空增量：东财动态 beg / 北证 lmt / 腾讯 count 单页约 60 交易日；库空 / 超 100 自然日 / `--full` 全量，备源 60 日保护仅全量路径）；`validate_recent` 增量校验分流；监控 `_maybe_sync_turnover()` 默认 3h（失败也计间隔 / 空库跳过 / 退避前调用），新增 `TURNOVER_AUTO_SYNC_ENABLED` / `TURNOVER_AUTO_SYNC_INTERVAL`；CLI `--full` 月度校准；新增 28 个用例（本快照 61/61 通过，累计 695） | [009](./current/009-market-turnover.md)、[004](./current/004-monitor-service.md) | [2026-11-13 增量同步 + 自动同步](./changes/2026-11-13-turnover-incremental-auto-sync.md) / [ADR-008](./decisions/008-turnover-incremental-and-auto-sync.md) |
 | 2026-11-13 | **成交额走势图分量线 + 轴下图例**：合计主线（2px）下新增沪/深/北三条分量细线（1.25px，青/琥珀/粉双主题），共享 Y 轴按四线非空值定范围、null 断线不连；图例四项置于 x 轴下方（HTML 色条粗细呼应线宽）；悬停同色圆点 + tooltip 行首圆点；新增 6 个契约用例（本快照 67/67 通过，累计 701）；本地 harness 浏览器 7 项实测全过 | [009](./current/009-market-turnover.md) | [2026-11-13 分量线与轴下图例](./changes/2026-11-13-turnover-chart-component-lines.md) |
-| 2026-11-13 | **成交额图例点击隐藏/显示**：轴下图例 span→button（data-series + aria-pressed + 键盘等效），点击切换系列可见性（is-off 变淡+删除线+色条灰化）；Y 轴按可见系列定标、全部隐藏居中恢复提示、tooltip/悬停点仅可见系列；状态跨刷新/区间/主题保留；契约用例 6→10（本快照 71/71，累计 705）；Node 运行时仿真 7 项全过 | [009](./current/009-market-turnover.md) | [2026-11-13 图例点击隐藏](./changes/2026-11-13-turnover-legend-toggle.md) |
+| 2026-11-13 | **成交额图例点击隐藏/显示**：轴下图例 span→button（data-series + aria-pressed + 键盘等效），点击切换系列可见性（is-off 变淡+删除线+色条灰化）；Y 轴按可见系列定标、全部隐藏居中恢复提示、tooltip/悬停点仅可见系列；状态跨刷新/区 间/主题保留；契约用例 6→10（本快照 71/71，累计 705）；Node 运行时仿真 7 项全过 | [009](./current/009-market-turnover.md) | [2026-11-13 图例点击隐藏](./changes/2026-11-13-turnover-legend-toggle.md) |
+| 2026-11-17 | **安全与可靠性加固批次**（用户指定顺序）：① P0-1 全站 CSRF 防护（T-06 闭环，Flask-WTF 启用 + 6 模板 13 表单补 token + fetch 统一 X-CSRFToken）；② P1-1 `/healthz` 健康检查（公开只读、真查库 + 监控线程判定、可选令牌门）；③ P1-2 告警邮件失败补发（pending/failed 按归属人补发，成败都计间隔，skipped 不回写）；④ 第四批行情源降级（新模块 `utils/quote_fallback.py`，雪球四条失败路径接东财 / 腾讯公开快照，网络异常按源退避）；⑤ 第四批 AI 告警上下文（新增第五引用范围 alarm，近 5 条系统告警注入提示词，PROMPT_VERSION `ai-007-v2`）；新增 5 个测试模块 75 例 + `tests/run_all.py`，全量 146 例通过 | [001](./current/001-user-auth.md)、[004](./current/004-monitor-service.md)、[007](./current/007-ai-analysis.md) | [2026-11-17 安全加固批次](./changes/2026-11-17-security-hardening.md) |
+| 2026-11-17 | **「生成分析」异步化**（用户反馈转圈圈干等）：`.env` `AI_TIMEOUT` 60→180（推理型模型 3k+ tokens 输出，60s 读超时）；点「生成分析」改 fetch 异步提交 + 「正在分析中」全屏浮层，成功落报告页、失败行内提示不丢表单参数；服务端按 `X-Requested-With: fetch` 头分流 JSON（失败 400/502 不落 flash）/ flash+redirect；按钮保留原生 formaction（无 JS 渐进增强）；新增 12 例（全量 158） | [007](./current/007-ai-analysis.md)、[008](./current/008-frontend-ui.md) | [2026-11-17 生成分析异步化](./changes/2026-11-17-ai-analyze-async.md) |
+| 2026-11-17 | **分析维度新增「量化角度」**（用户要求）：第六维度 `quantitative`（多因子综合评分：估值偏离 + 涨跌 + 52 周位置 + 相对强弱加权，不引入新数据源）；`DIMENSION_DESCS` / `DIM_ICONS`（复用 `i-chart`）同步补齐，模板与提示词零改动自动生效；老配置不自动加新键；新增 5 例（全量 163） | [007](./current/007-ai-analysis.md) | [2026-11-17 维度新增量化角度](./changes/2026-11-17-ai-dimension-quantitative.md) |
+| 2026-11-17 | **追问异步化**（用户反馈"点了没反应"）：实测服务端正常，根因是追问未异步化（整页 POST 卡住等 AI，无即时反馈）+ 网关 qwen3.5-plus 两次 ReadTimeout（60s/180s）；`initAskComposer()` 改 fetch（Enter `requestSubmit(sendBtn)` 同路，连通测试按钮按 submitter 放行），composer 内「思考中」点阵 + 失败行内提示不丢输入；服务端复用 `_fail`/`_wants_json` 分流；新增 11 例（全量 174） | [007](./current/007-ai-analysis.md)、[008](./current/008-frontend-ui.md) | [2026-11-17 追问异步化](./changes/2026-11-17-ai-ask-async.md) |
 
 ---
 

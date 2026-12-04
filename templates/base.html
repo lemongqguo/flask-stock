@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    {# CSRF（T-06）：Flask-WTF CSRFProtect 已全站启用。表单用隐藏域，fetch 走 X-CSRFToken 头 #}
+    <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>{% block title %}股池监控台{% endblock %}</title>
     <link rel="icon" href="/static/favicon.ico" type="image/x-icon">
     <link href="{{ static_url('css/theme.css') }}" rel="stylesheet">

@@ -30,12 +30,15 @@ CONFIG_DEFAULTS = {
     'dimensions': None,
 }
 
-# 引用数据范围的可选段：页面勾选，落库为逗号串
+# 引用数据范围的可选段：页面勾选，落库为逗号串。
+# 注意：默认范围（CONFIG_DEFAULTS / effective 的 env 默认值）**不含 alarm**——
+# 告警上下文是按需增强项，保持默认的用户行为与提示词结构不变（第四批新增）。
 DATA_SCOPES = {
     'quote': '行情（现价 / 52 周高低）',
     'valuation': '估值（PE / PB）',
     'indicator': '指标（回撤 / 相对强弱）',
     'kline': 'K 线（5 / 20 日涨跌）',
+    'alarm': '告警（近 5 条系统告警）',
 }
 
 # 分析维度白名单：**每个维度都必须有对应数据支撑**，否则模型只能编。
@@ -45,6 +48,7 @@ DIMENSIONS = {
     'technical': '技术面',
     'relative': '相对强弱',
     'position': '52 周位置',
+    'quantitative': '量化角度',
     'risk': '风险',
 }
 
@@ -54,6 +58,7 @@ DIMENSION_DESCS = {
     'technical': '近 5 / 20 日涨跌与 K 线信号',
     'relative': '对基准指数的超额收益',
     'position': '现价在 52 周区间中的位置',
+    'quantitative': '多因子综合评分（估值 / 涨跌 / 位置 / 相对强弱加权）',
     'risk': '告警命中与数据缺口',
 }
 
@@ -154,6 +159,42 @@ class StockAiReport(BaseModel):
         """该标的最近一条报告（含追问），无则 None。"""
         rows = cls.list_by_stock(stock_master_id, limit=1)
         return rows[0] if rows else None
+
+    @classmethod
+    def list_followups_after(cls, stock_master_id, since, limit=3):
+        """
+        该标的在 `since` 之后的追问记录（**升序**），用于多轮追问的上下文。
+
+        只取 `since` 之后的：换了新一轮正式分析后，旧的追问不该再混进新对话。
+
+        :param since: 上一轮正式分析的 `created_at`（缺失则直接返回空，不猜顺序）
+        :return: [报告行 dict]；查询失败返回空列表
+        """
+        if not since:
+            return []
+        query = ("SELECT * FROM stock_ai_report WHERE stock_master_id = %s "
+                 "AND verdict = %s AND created_at >= %s "
+                 "ORDER BY created_at ASC, id ASC LIMIT %s")
+        try:
+            rows = cls.execute_query(query, (stock_master_id, VERDICT_QA, since,
+                                             max(1, int(limit or 1))))
+        except Exception:
+            logger.exception('查询追问历史失败 stock_master_id=%s', stock_master_id)
+            return []
+        return cls._rows_to_dicts(rows)
+
+    @classmethod
+    def list_followups(cls, stock_master_id, limit=3):
+        """最近的追问（倒序），页面据此把上文对话串出来。失败返回空列表。"""
+        query = ("SELECT * FROM stock_ai_report WHERE stock_master_id = %s "
+                 "AND verdict = %s ORDER BY created_at DESC, id DESC LIMIT %s")
+        try:
+            rows = cls.execute_query(query, (stock_master_id, VERDICT_QA,
+                                             max(1, int(limit or 1))))
+        except Exception:
+            logger.exception('查询追问记录失败 stock_master_id=%s', stock_master_id)
+            return []
+        return cls._rows_to_dicts(rows)
 
     @classmethod
     def latest_analysis(cls, stock_master_id):

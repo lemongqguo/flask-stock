@@ -53,6 +53,7 @@ from utils.alarm_rules import (
     threshold_of,
 )
 from utils.alarm_throttle import AlarmThrottle
+from utils import quote_fallback
 from utils.indicator_rules import (
     DEFAULT_BENCH_CODE,
     DEFAULT_THRESHOLDS,
@@ -101,6 +102,16 @@ class StockMonitor:
         self._turnover_next_sync_at = 0.0
         self._turnover_last_at = None   # 最近一次自动同步时间（墙钟，供状态展示）
         self._turnover_last_ok = None   # 最近一次自动同步成败
+        # 独立同步线程（2026-11-20）：主循环一轮要 30 分钟以上，挂在那里 5 分钟间隔兑现不了
+        self.turnover_thread = None
+        # 行情降级链（第四批）：雪球不可用时按 ORDER 尝试东财/腾讯。
+        # 降级路径不走雪球的节流 sleep，必须自控频：每股代码最小间隔 + 按源退避
+        self._fallback_lock = threading.Lock()
+        self._fallback_last_at = {}    # stock_code -> 上次请求（monotonic）
+        self._fallback_backoff = {}    # source -> 退避截止（monotonic）
+        # 告警邮件失败补发（P1-2）：下次扫描时间（monotonic），0 = 启动后首轮即扫描
+        self._alarm_retry_next_at = 0.0
+        self._alarm_retry_last = None   # 最近一轮补发结果（墙钟 + 计数，供状态展示）
         # 生效基准指数（账户设置 > IND_BENCH > 沪深300）：_check_indicators 每只股票都会问一次，
         # 直接打库会放大成 N 次查询，故缓存 60 秒（改设置后一分钟内生效）
         self._bench_code_cache = None
@@ -119,6 +130,8 @@ class StockMonitor:
             'errors': 0,
             'last_round_at': None,
             'daily_summary': None,
+            'alarm_retry': None,
+            'quote_fallback': 0,
         }
 
     # ------------------------------------------------------------------
@@ -180,6 +193,12 @@ class StockMonitor:
                 target=self.monitor_loop, name='stock-monitor', daemon=True
             )
             self.monitor_thread.start()
+            # 成交额同步独立成线程：与行情采集解耦，才能按配置的间隔准时执行
+            if getattr(self.config, 'TURNOVER_AUTO_SYNC_ENABLED', True):
+                self.turnover_thread = threading.Thread(
+                    target=self._turnover_sync_loop, name='turnover-sync', daemon=True
+                )
+                self.turnover_thread.start()
             logger.info('股票监控已启动 pid=%s thread=%s', os.getpid(), self.monitor_thread.name)
             return True
 
@@ -204,6 +223,12 @@ class StockMonitor:
             thread.join(timeout=join_timeout)
             if thread.is_alive():
                 logger.warning('监控线程 %s 秒内未退出，将由退出看门狗处理', join_timeout)
+
+        turnover = self.turnover_thread
+        if turnover and turnover.is_alive():
+            turnover.join(timeout=join_timeout)
+            if turnover.is_alive():
+                logger.warning('成交额同步线程 %s 秒内未退出，将由退出看门狗处理', join_timeout)
         logger.info('股票监控已停止')
         return True
 
@@ -256,6 +281,7 @@ class StockMonitor:
             'xueqiu_backoff_reason': self._xueqiu_backoff_reason,
             'turnover_last_sync_at': self._turnover_last_at,
             'turnover_last_sync_ok': self._turnover_last_ok,
+            'alarm_retry_last': self._alarm_retry_last,
             'stats': dict(self.stats),
         }
 
@@ -354,12 +380,12 @@ class StockMonitor:
         token = XueqiuToken.TOKEN
         if not token:
             if self._notice_throttle.should_fire('xueqiu:no-token'):
-                logger.warning('未配置雪球 Token（环境变量 XUEQIU_TOKEN），跳过行情获取')
-            return None
+                logger.warning('未配置雪球 Token（环境变量 XUEQIU_TOKEN），降级到备用行情源')
+            return self._fetch_quote_fallback(stock_code)
 
-        # Token 失效/限流退避期内不再请求，避免无效调用刷屏
+        # Token 失效/限流退避期内不再请求，避免无效调用刷屏（改走降级源）
         if self._xueqiu_backoff_remaining() > 0:
-            return None
+            return self._fetch_quote_fallback(stock_code)
 
         try:
             # 节流：规避雪球限流。收盘后区间更长（不再停采，见 2026-10-23 变更）
@@ -372,8 +398,8 @@ class StockMonitor:
             data = ball.quote_detail(stock_code)
 
             if not isinstance(data, dict) or 'data' not in data or 'quote' not in data['data']:
-                logger.warning('雪球返回数据格式异常 stock=%s', stock_code)
-                return None
+                logger.warning('雪球返回数据格式异常 stock=%s，降级到备用行情源', stock_code)
+                return self._fetch_quote_fallback(stock_code)
 
             quote = data['data']['quote']
             stock_data = {
@@ -402,7 +428,73 @@ class StockMonitor:
             return stock_data
         except Exception as exc:
             self._handle_xueqiu_error(stock_code, exc)
+            return self._fetch_quote_fallback(stock_code)
+
+    def _fetch_quote_fallback(self, stock_code):
+        """
+        雪球不可用时的行情降级（第四批）：按 `QUOTE_FALLBACK_ORDER` 依次尝试备用源。
+
+        背景：Token 失效 / 限流 / 未配置时雪球路径直接返回 None，价格 / PE / PB /
+        指标告警判定整体停摆；东财 / 腾讯的公开快照不需要 Token，可接续监控。
+
+        限速两条（降级路径不走雪球的节流 sleep，必须自己控频）：
+        - **每股代码** `QUOTE_FALLBACK_MIN_INTERVAL` 秒内不重复请求——交易时段轮间隔
+          为 0，同一代码又可能被多个订单共享，这是唯一的一道闸；
+        - **按源退避** `QUOTE_FALLBACK_BACKOFF_SECONDS` 秒——只对网络异常退避。
+          解析不到数据（代码不存在 / 字段缺失）**不**退避：否则一只坏代码
+          就能把整个源关掉 5 分钟，连坐其他正常标的。
+
+        :return: 与雪球路径同构的 dict；全部源不可用返回 None
+        """
+        if not getattr(self.config, 'QUOTE_FALLBACK_ENABLED', True):
             return None
+
+        min_interval = float(getattr(self.config, 'QUOTE_FALLBACK_MIN_INTERVAL', 30) or 0)
+        now = time.monotonic()
+        with self._fallback_lock:
+            last = self._fallback_last_at.get(stock_code, 0.0)
+            if min_interval > 0 and now - last < min_interval:
+                return None
+            # 先置位再请求：失败也占位，防止并发订单对同一代码连打
+            self._fallback_last_at[stock_code] = now
+
+        try:
+            backoff_seconds = max(0, int(getattr(self.config, 'QUOTE_FALLBACK_BACKOFF_SECONDS', 300) or 300))
+        except (TypeError, ValueError):
+            backoff_seconds = 300
+        order = [part.strip().lower() for part in
+                 str(getattr(self.config, 'QUOTE_FALLBACK_ORDER', 'tencent,eastmoney') or '').split(',')
+                 if part.strip()]
+
+        for source in order:
+            if source not in quote_fallback.SOURCES:
+                logger.warning('忽略未知降级行情源：%r', source)
+                continue
+            with self._fallback_lock:
+                until = self._fallback_backoff.get(source, 0.0)
+            if now < until:
+                continue
+            try:
+                data = quote_fallback.fetch_quote(source, stock_code)
+            except Exception:
+                # 网络异常：按源退避，换个源继续（不放弃本轮）
+                with self._fallback_lock:
+                    self._fallback_backoff[source] = time.monotonic() + backoff_seconds
+                self.stats['errors'] += 1
+                logger.exception('降级行情源 %s 请求失败，退避 %ss stock=%s',
+                                 source, backoff_seconds, stock_code)
+                continue
+            if not data:
+                continue
+            self.stats['quote_fallback'] += 1
+            logger.info(
+                '降级行情[%s] name=%s stockid=%s current=%s pe=%s pb=%s 52W低=%s 52W高=%s',
+                quote_fallback.SOURCE_LABELS.get(source, source),
+                data.get('name'), stock_code, data.get('current'),
+                data.get('pe_ttm'), data.get('pb'), data.get('low52w'), data.get('high52w'),
+            )
+            return data
+        return None
 
     # ------------------------------------------------------------------
     # 告警
@@ -646,7 +738,7 @@ class StockMonitor:
         - 走增量路径（库非空只取最近约 60 个交易日）；**空库跳过**——避免无人值守时
           腾讯备源全量写入造成口径污染（历史全量应 CSV 导入或手动同步）；
         - **失败也计入间隔**：交易时段轮间隔为 0，失败若下轮重试等于每几秒打一次挂掉的源；
-        - 与雪球无关（东财/腾讯源），调用点在雪球退避检查之前，Token 失效不阻断本任务。
+        - 与雪球无关（东财/腾讯源），由独立线程 `_turnover_sync_loop` 驱动，不受行情节流影响。
         """
         if not getattr(self.config, 'TURNOVER_AUTO_SYNC_ENABLED', True):
             return False
@@ -672,6 +764,113 @@ class StockMonitor:
         self._turnover_last_ok = True
         logger.info('市场成交额自动同步完成：%s', summary)
         return True
+
+    def _turnover_sync_loop(self):
+        """
+        市场成交额独立同步线程（009，2026-11-20 从 monitor_loop 解耦）。
+
+        为什么独立：主循环一轮要处理全部活跃订单，每只拉取前有 30~300s 节流，
+        一轮本身就要 30 分钟以上（82 只 / 6 线程实测 35~43 分钟），挂在里面的
+        TURNOVER_AUTO_SYNC_INTERVAL=300 永远兑现不了。成交额走东财/腾讯、与雪球无关，
+        单开线程后才能按配置间隔执行。
+
+        每轮只睡到「下次到点时间」，并封顶 60s：停止信号随时可打断，也便于配置变更生效。
+        """
+        logger.info('成交额自动同步线程启动')
+        while not self._stop_event.is_set():
+            try:
+                self._maybe_sync_turnover()
+            except Exception:
+                self.stats['errors'] += 1
+                logger.exception('市场成交额自动同步处理失败')
+            remaining = self._turnover_next_sync_at - time.monotonic()
+            if self._stop_event.wait(max(1.0, min(remaining, 60.0))):
+                break
+        logger.info('成交额自动同步线程退出')
+
+    def _maybe_retry_alarm_mails(self):
+        """
+        告警邮件失败补发（P1-2）：把 pending / failed 的告警按归属人重发。
+
+        背景：告警的状态是「落库 → 发信 → 回写」一次定生死，SMTP 抖一次
+        （网络波动 / 限流 / 邮件端临时 4xx）这封告警就永久停在 failed，
+        用户再也收不到——价格告警的价值全在时效，事后不会有人去翻历史记录。
+
+        设计要点：
+        - 每 ALARM_RETRY_INTERVAL 秒扫一轮（默认 30 分钟），**成败都计间隔**
+          （与成交额同步一致：SMTP 挂掉时若每轮重试会打成日志与连接风暴）；
+        - 只补 pending / failed，**skipped 不补**（那是"故意不发"，见 list_unsent）；
+        - 邮件总开关关闭时整轮跳过、**不碰任何行**——否则回写会把 failed
+          改成 skipped，重新打开开关也补不回来了；
+        - 补发走与首发相同的 _send_alert_mail_status，按订单归属人的开关与
+          邮箱发；拿到 skipped 也不回写，等设置就绪后的下一轮自然补上；
+        - 单轮最多 ALARM_RETRY_BATCH 条、窗口 ALARM_RETRY_WINDOW_HOURS 小时，
+          补发主题带【补发】前缀与原始告警时间，避免与首发混淆。
+        """
+        if not getattr(self.config, 'ALARM_RETRY_ENABLED', True):
+            return False
+        if not getattr(self.config, 'ALARM_MAIL_ENABLED', True):
+            # 总开关关闭：连行都不查，保持 failed/pending 原样
+            return False
+        try:
+            interval = max(60, int(getattr(self.config, 'ALARM_RETRY_INTERVAL', 1800) or 1800))
+        except (TypeError, ValueError):
+            interval = 1800  # 非法配置形态回落默认，确保先置位再执行（防每轮报错风暴）
+        now = time.monotonic()
+        if now < self._alarm_retry_next_at:
+            return False
+        self._alarm_retry_next_at = now + interval  # 到点即置位，成败都计间隔（防重试风暴）
+
+        hours = getattr(self.config, 'ALARM_RETRY_WINDOW_HOURS', 24)
+        batch = getattr(self.config, 'ALARM_RETRY_BATCH', 20)
+        try:
+            rows = StockAlarm.list_unsent(hours=hours, limit=batch)
+        except Exception:
+            self.stats['errors'] += 1
+            logger.exception('查询待补发告警失败')
+            return False
+        if not rows:
+            return False
+
+        sent = failed = skipped = 0
+        for row in rows:
+            if self._stop_event.is_set():
+                break
+            alarm_id = row.get('id')
+            stock_name = row.get('stock_name') or row.get('stock_code') or '未知标的'
+            alarm_time = row.get('alarm_time')
+            time_text = (alarm_time.strftime('%Y-%m-%d %H:%M')
+                         if hasattr(alarm_time, 'strftime') else str(alarm_time or ''))
+            subject = f'【补发】{stock_name} 告警（{time_text}）'
+            body = (row.get('alarm_text') or '') + f'\n\n（本邮件为失败补发，原始告警时间 {time_text}）'
+            try:
+                status = self._send_alert_mail_status(
+                    subject, body,
+                    alarm_type=row.get('alarm_type'),
+                    owner_user_id=row.get('user_id'),
+                )
+            except Exception:
+                self.stats['errors'] += 1
+                logger.exception('补发告警邮件异常 id=%s', alarm_id)
+                continue
+            if status == NOTIFY_SENT:
+                StockAlarm.update_notify_status(alarm_id, NOTIFY_SENT)
+                sent += 1
+            elif status == NOTIFY_FAILED:
+                # 保持 failed，等下一轮（间隔已置位，不会立刻重试）
+                failed += 1
+            else:
+                # skipped：开关/收件人仍未就绪，**不回写**，保留 pending/failed 原状
+                skipped += 1
+
+        self._alarm_retry_last = {
+            'at': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'scanned': len(rows), 'sent': sent, 'failed': failed, 'skipped': skipped,
+        }
+        self.stats['alarm_retry'] = dict(self._alarm_retry_last)
+        logger.info('告警邮件补发一轮：待补 %s，补成 %s，仍失败 %s，跳过 %s',
+                    len(rows), sent, failed, skipped)
+        return sent > 0
 
     def _check_indicators(self, stock, stock_data):
         """
@@ -960,12 +1159,12 @@ class StockMonitor:
                 self.stats['errors'] += 1
                 logger.exception('每日汇总邮件处理失败')
 
-            # 市场成交额自动同步：与雪球无关（东财/腾讯源），同样放在退避检查之前
+            # 告警邮件失败补发（P1-2）：与雪球无关（SMTP），同样放在退避检查之前
             try:
-                self._maybe_sync_turnover()
+                self._maybe_retry_alarm_mails()
             except Exception:
                 self.stats['errors'] += 1
-                logger.exception('市场成交额自动同步处理失败')
+                logger.exception('告警邮件补发处理失败')
 
             # 雪球退避期（Token 失效/限流）：整轮跳过，等退避结束再试
             backoff = self._xueqiu_backoff_remaining()

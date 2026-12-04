@@ -6,27 +6,26 @@ FROM python:3.12-slim
 WORKDIR /app
 
 # 设置环境变量
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
+# PIP_NO_CACHE_DIR：镜像里不再残留 ~38MB 的 pip 下载缓存
+# PIP_NO_COMPILE：安装时不再生成 ~55MB 的 .pyc（运行时也不会生成，见 PYTHONDONTWRITEBYTECODE）
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_NO_COMPILE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# 复制项目文件
+# 先只拷依赖清单再安装：之后改业务代码不会让这一层缓存失效，
+# 否则每次改代码都会触发重装 numpy/pandas 等 200MB+ 的包，并在旧镜像/悬空层里不断堆积。
+COPY ./flask-stock/requirements.txt .
+
+# 所有依赖都有 cp312 预编译 wheel（numpy/pandas 也是），PyMySQL 是纯 Python 实现，
+# 运行时不需要 libmysqlclient；因此完全不装 gcc/build-essential/libmysqlclient-dev 等编译链，
+# 顺带省掉 libssl-dev、libc6-dev、linux-libc-dev 等约 40MB+ 的 -dev 头文件。
+RUN pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
+
+# 复制项目文件（.git / logs / __pycache__ / tests / spec / .env 等
+# 由构建上下文根目录的 .dockerignore 排除，不进镜像）
 COPY ./flask-stock/ .
-
-# 安装系统依赖和Python包
-RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
-    && rm -f /var/lib/apt/lists/lock /var/cache/apt/archives/lock \
-    && (apt-get update || apt-get update || sleep 10; apt-get update) \
-    && apt-get install -y --no-install-recommends \
-        gcc \
-        default-libmysqlclient-dev \
-        pkg-config \
-        build-essential \
-    && pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple \
-    && pip install --upgrade pip \
-    && pip install -r requirements.txt \
-    && apt-get purge -y --auto-remove gcc build-essential \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
 
 # 创建非root用户以提高安全性
 RUN useradd --create-home --shell /bin/bash app \

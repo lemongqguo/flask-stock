@@ -129,7 +129,7 @@
             </div>
             <div class="ai-actions">
                 <button type="submit" form="ai-params" formaction="{{ url_for('ai.analyze') }}"
-                        class="btn btn-primary" {{ 'disabled' if not ready }}
+                        class="btn btn-primary" data-ai-analyze {{ 'disabled' if not ready }}
                         title="{{ ready_reason or '用当前参数生成一次分析' }}">
                     <svg width="15" height="15"><use href="#i-sparkles"/></svg> 生成分析
                 </button>
@@ -140,6 +140,12 @@
                 <button type="button" class="btn btn-ghost" data-ai-focus title="回到顶部搜索框换一只">
                     <svg width="15" height="15"><use href="#i-search"/></svg> 换个标的
                 </button>
+            </div>
+            {# 异步分析失败的行内提示（theme.js initAiAnalyze 填充）：整页 POST 失败要回跳还丢参数，
+               现在停在原地报错，用户刚改的参数原样保留 #}
+            <div class="ai-analyze-error" id="ai-analyze-error" hidden>
+                <svg width="15" height="15"><use href="#i-alert"/></svg>
+                <span data-ai-analyze-error-text></span>
             </div>
         </div>
 
@@ -164,7 +170,20 @@
                     <div class="v {{ tone_of(latest.verdict) }}">{{ latest.verdict or '未知' }}</div>
                     <div class="k">综合评级</div>
                 </div>
-                {% if latest.confidence is not none %}
+                {# 置信度拆成两个：模型自评（三档，不假装是概率）+ 系统算的数据可信度 #}
+                {% set level = latest.content.confidence_level %}
+                {% set rel = latest.content.reliability %}
+                {% if level and level != '未知' %}
+                <div class="confidence">
+                    <div style="font-size:12px;color:var(--muted)">
+                        模型自评 <b>{{ level }}</b>
+                        {% if rel and rel.score is not none %}
+                        <br>数据可信度 <b class="num">{{ rel.score }}%</b>（{{ rel.level }}）
+                        {% endif %}
+                    </div>
+                </div>
+                {% elif latest.confidence is not none %}
+                {# 旧报告没有 confidence_level：保留原百分比条，历史记录照常可读 #}
                 {% set conf = latest.confidence|float %}
                 <div class="confidence">
                     <div style="font-size:12px;color:var(--muted)">置信度 <b class="num">{{ "%.0f"|format(conf) }}%</b></div>
@@ -179,8 +198,56 @@
                 {% endif %}
             </div>
 
+            {# 代码层闸门的可见结果：数据缺口降级 / 数据偏旧，都在正文之前明说 #}
+            {% set rel = latest.content.reliability %}
+            {% set ctx = latest.content.context if latest.content.context else {} %}
+            {% set age = ctx.data_age_days %}
+            {% if latest.content.degraded %}
+            <div class="report-body" style="padding-bottom:0">
+                <div class="hint-inline warn" style="margin:0">
+                    <svg width="15" height="15"><use href="#i-alert"/></svg>
+                    <div>
+                        {% if latest.content.verdict_capped %}
+                        因数据缺口，本次评级已降级为「持有」：{% else %}数据存在缺口：{% endif %}
+                        {{ latest.content.degrade_reason }}
+                    </div>
+                </div>
+            </div>
+            {% endif %}
+            {% if age is number and age > data_warn_days %}
+            <div class="report-body" style="padding-bottom:0">
+                <div class="hint-inline warn" style="margin:0">
+                    <svg width="15" height="15"><use href="#i-alert"/></svg>
+                    <div>数据为 {{ age }} 天前（预警线 {{ data_warn_days }} 天），结论可能已不代表当前市场状态。</div>
+                </div>
+            </div>
+            {% endif %}
+
+            {# 追问发出后先把问题显示在这里（JS 填入并清空输入框）；
+               成功后整页跳到落库的问答卡片，失败则收回输入框让用户改后重发。 #}
+            <div class="report-body ai-pending-ask" id="ai-pending-ask" hidden>
+                <div class="ai-qa">
+                    <div class="ai-qa-q"><span class="muted">问</span><span data-ai-pending-question></span></div>
+                    <div class="ai-qa-a ai-qa-pending">
+                        <span class="ai-thinking-dots" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+                        正在生成回答…
+                    </div>
+                </div>
+            </div>
+
             {% if latest.verdict == qa_verdict %}
             <div class="report-body">
+                {# 多轮：把这条之前的几轮问答也显示出来，和发给模型的上下文一致 #}
+                {% if thread %}
+                <div class="section-title">上文对话（最多 {{ thread|length }} 轮，本次追问会一并带给模型）</div>
+                {% for turn in thread %}
+                <div class="ai-qa">
+                    <div class="ai-qa-q"><span class="muted">问</span>{{ turn.question }}</div>
+                    <div class="ai-qa-a">{{ turn.answer }}</div>
+                </div>
+                {% endfor %}
+                <div class="section-title">本次追问</div>
+                {% endif %}
                 <div class="ai-qa">
                     <div class="ai-qa-q"><span class="muted">问</span>{{ latest.content.question }}</div>
                     <div class="ai-qa-a">{{ latest.content.answer }}</div>
@@ -216,7 +283,13 @@
                     <div class="pc pros">
                         <h5><svg width="14" height="14"><use href="#i-arrow-up"/></svg> 支撑因素</h5>
                         {% if latest.content.supports %}
-                        <ul>{% for item in latest.content.supports %}<li>{{ item }}</li>{% endfor %}</ul>
+                        <ul>{% for item in latest.content.supports %}
+                            <li>{{ item }}
+                                {% if item in (latest.content.unverified_supports or []) %}
+                                <span class="muted" style="font-size:11.5px">（该数字未在给定数据中找到，请自行核实）</span>
+                                {% endif %}
+                            </li>
+                        {% endfor %}</ul>
                         {% else %}<div class="muted">—</div>{% endif %}
                     </div>
                     <div class="pc cons">
@@ -245,11 +318,22 @@
         {# 已选标的但没有报告 #}
         <div class="card">
             <div class="ai-empty" style="padding:56px 20px">
-                <span class="ai-tool-icon" style="margin:0 auto 12px">
-                    <svg width="17" height="17"><use href="#i-sparkles"/></svg>
-                </span>
-                <h3>{{ stock.stock_name }} 还没有分析报告</h3>
-                <p>右侧选好模型与分析维度后，点上方「生成分析」开始。</p>
+                {# 空闲态：提示去哪开始。生成分析时被 JS 藏起来，换成下面的「思考中」 #}
+                <div id="ai-empty-idle">
+                    <span class="ai-tool-icon" style="margin:0 auto 12px">
+                        <svg width="17" height="17"><use href="#i-sparkles"/></svg>
+                    </span>
+                    <h3>{{ stock.stock_name }} 还没有分析报告</h3>
+                    <p>右侧选好模型与分析维度后，点上方「生成分析」开始。</p>
+                </div>
+                {# 「思考中」状态（theme.js initAiAnalyze 控制显隐，借鉴腾讯客户端）：
+                    点阵呼吸动画 + 文案，就放在这张空态卡片里——不挡页面，
+                    分析期间可以照常切换其它页面，完成后回到本页报告会自动展示 #}
+                <div class="ai-thinking" id="ai-thinking" hidden role="status">
+                    <span class="ai-thinking-dots" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+                    <div class="ai-thinking-title">思考中...</div>
+                    <p class="ai-thinking-hint">推理型模型可能要 1~3 分钟。可以先去别的页面看看，完成后回到这里报告会自动展示。</p>
+                </div>
             </div>
         </div>
         {% endif %}
@@ -295,7 +379,10 @@
            放在标的/报告分支之外：**密钥入口必须随时可达**（没密钥时正需要它录入），
            但「发送」只在"已就绪 + 有上一轮分析"时才可用，避免点了必然失败。 #}
         {% set can_ask = ready and latest %}
-        <form class="ask-box" method="POST" action="{{ url_for('ai.ask') }}" data-submit-once>
+        {# 追问由 initAskComposer() 自己管理禁用与重复提交，不再挂通用 data-submit-once；
+           否则通用监听器会先把发送键置灰，异步监听器随后误判为已提交而直接返回。 #}
+        <form class="ask-box" method="POST" action="{{ url_for('ai.ask') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="stock_id" value="{{ stock_id or '' }}">
             <textarea class="ask-input" name="question" rows="1" maxlength="{{ question_max }}"
                       placeholder="给 {{ model or 'AI' }} 发送消息"
@@ -356,6 +443,18 @@
                 Enter 发送 · Shift+Enter 换行 · 最多 {{ question_max }} 字
                 {%- if not latest %} · 生成一次分析后即可追问{% endif %}
                 {%- if ai_info.key_source == 'runtime' %} · 密钥来自本次运行录入（重启失效）{% endif %}
+                {# 追问异步提交时的「思考中」（theme.js initAskComposer 控制显隐，复用点阵动画）：
+                    不挡页面，等待期间可以照常切换其它页面，完成后回到这里问答会自动展示 #}
+                <span class="ask-thinking" id="ai-ask-thinking" hidden role="status">
+                    <span class="ai-thinking-dots" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+                    思考中，可能要 1~3 分钟；可以先去别的页面看看
+                </span>
+            </div>
+
+            {# 追问失败的行内提示（theme.js initAskComposer 写入）：不丢输入框里刚写的问题 #}
+            <div class="ai-analyze-error" id="ai-ask-error" hidden>
+                <svg width="15" height="15"><use href="#i-alert"/></svg>
+                <span data-ai-ask-error-text></span>
             </div>
         </form>
     </div>
@@ -363,6 +462,7 @@
     <!-- 右栏：参数 + 快照 + 历史 -->
     <div class="rail">
         <form class="card rail-card" id="ai-params" method="POST" action="{{ url_for('ai.save_config') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="rail-title">分析参数</div>
             <input type="hidden" name="stock_id" value="{{ stock_id or '' }}">
 
@@ -483,8 +583,10 @@
                 <span class="cell-avatar">{{ 'A' if row.verdict != qa_verdict else 'Q' }}</span>
                 <span style="flex:1;min-width:0">
                     <div class="t">{{ row.verdict or '未知' }}
-                        {% if row.verdict != qa_verdict and row.confidence is not none %}
-                        · {{ "%.0f"|format(row.confidence|float) }}%
+                        {% set rlevel = row.content.confidence_level %}
+                        {% if row.verdict != qa_verdict %}
+                            {% if rlevel and rlevel != '未知' %} · {{ rlevel }}
+                            {% elif row.confidence is not none %} · {{ "%.0f"|format(row.confidence|float) }}%{% endif %}
                         {% endif %}
                     </div>
                     <div class="m">{{ row.created_at }} · {{ row.tokens_used or 0 }} tokens</div>
@@ -499,4 +601,6 @@
     </div>
 </div>
 {% endif %}
+
 {% endblock %}
+
