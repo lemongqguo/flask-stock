@@ -28,6 +28,12 @@ ALARM_ACTIVE_CONDITION = """
 class StockMaster(BaseModel):
     table_name = 'stock_master'
     search_fields = ['stock_name', 'stock_code']
+    # update() 的可写字段白名单：旧实现用 `hasattr(cls(), key)`，会把 id / user_id /
+    # created_at 也放行——一旦调用方误传就能改写主键或订单归属。
+    _UPDATABLE_FIELDS = frozenset({
+        'stock_name', 'stock_code', 'target_pettm', 'target_pb',
+        'current_pe', 'current_pb', 'status',
+    })
 
     def __init__(self, id=None, stock_name=None, stock_code=None, target_pettm=None,
                  current_pe=None, target_pb=None, current_pb=None, status='active',
@@ -117,18 +123,26 @@ class StockMaster(BaseModel):
     def update(cls, id, **kwargs):
         """
         更新订单记录
+
+        **显式写 `updated_at = NOW()`**：MySQL 的 `ON UPDATE CURRENT_TIMESTAMP`
+        只在**列值真的发生变化**时才刷新时间戳——写入与原值相同的 PE/PB 不会更新它。
+        监控每轮都会回写 PE/PB，若依赖隐式行为，行情没变的标的 `updated_at` 会一直
+        停在旧值，在 `get_active_stocks` 的「最久未被采集优先」排序里永远钉在队首，
+        反而把后面的标的饿死。这里显式写时间戳，让 `updated_at` 稳定表示
+        「这行最后一次被写入的时刻」。
         """
         # 构建动态更新语句
         fields = []
         params = []
         for key, value in kwargs.items():
-            if hasattr(cls(), key):
+            if key in cls._UPDATABLE_FIELDS:
                 fields.append(f"{key} = %s")
                 params.append(value)
 
         if not fields:
             return True
 
+        fields.append('updated_at = NOW()')
         params.append(id)
         query = f"UPDATE stock_master SET {', '.join(fields)} WHERE id = %s"
 
@@ -154,6 +168,9 @@ class StockMaster(BaseModel):
 
         :param owner_user_id: 可见范围，见 `utils.access.build_owner_where`
         """
+        # page=0 / 负数会算出负 OFFSET，MySQL 直接语法报错并被上层吞成"空列表"
+        page = max(1, int(page or 1))
+        per_page = max(1, int(per_page or 10))
         offset = (page - 1) * per_page
 
         # 构建查询语句，关联仓库表获取当前价格
@@ -313,23 +330,37 @@ class StockMaster(BaseModel):
         return 0
 
     @classmethod
-    def get_active_stocks(cls, limit=100):
+    def get_active_stocks(cls, limit=100, offset=0):
         """
-        获取所有活跃状态的股票（用于监控）。
+        获取活跃状态的股票（用于监控），支持分批轮转。
 
         **刻意不加归属过滤**：监控线程必须照看所有人的订单。
         同一代码被多人持有时会产出多行，外部请求由 `StockMonitor` 的本轮缓存去重。
+
+        **排序按「最久没被采集」而不是 id**（2026-12-09）：
+
+        监控每轮要跑完全部活跃标的（受全局抓取节流限制，一轮常要二三十分钟），
+        而进程可能在此期间重启。原先 `ORDER BY id DESC` 让**最小 id 永远排在队尾**：
+        每次重启都从最大 id 重新开始，队尾的老订单**永远轮不到**（实测 id=1 的
+        PE/PB 停留在 2026-12-08，而同代码的 id=95 已更新到 12-09）。
+
+        改为 `ORDER BY updated_at ASC, id ASC`（最久没被采集的排前面）后：
+        - 已采集过的标的 `updated_at` 变新，自然排到队尾；
+        - 排队没轮到的 `updated_at` 保持最旧，下一轮**优先补上**；
+        - 状态存在数据库里，**进程重启也不丢**——这是 offset 内存态做不到的。
+
+        `offset` 保留给调用方做人工分批；监控主循环不再依赖它轮转（见 stock_monitor）。
         """
         # 使用 CAST 将 ENUM 类型的 status 转为字符串
         query = """
         SELECT *, CAST(status AS CHAR) as status
         FROM stock_master 
         WHERE CAST(status AS CHAR) = 'active'
-        ORDER BY id DESC
-        LIMIT %s
+        ORDER BY updated_at ASC, id ASC
+        LIMIT %s OFFSET %s
         """
         try:
-            result = cls.execute_query(query, (limit,))
+            result = cls.execute_query(query, (max(1, int(limit or 1)), max(0, int(offset or 0))))
             return result
         except Exception:
             logger.exception('获取活跃股票失败')

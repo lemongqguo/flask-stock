@@ -14,6 +14,8 @@
         <span class="type-badge pb">PB</span>
     {%- elif t == 'indicator' -%}
         <span class="type-badge indicator">指标{% if subtype %} · {{ {'low52w':'52周新低','drawdown':'52周回撤','rs20':'20日跑输','rs5':'5日倍数','combo':'组合信号','low_drawdown':'新低+回撤'}.get(subtype, subtype) }}{% endif %}</span>
+    {%- elif t == 'strategy' -%}
+        <span class="type-badge indicator">小熊策略{% if subtype %} · {{ {'combo':'估值+超跌命中'}.get(subtype, subtype) }}{% endif %}</span>
     {%- else -%}
         <span class="type-badge">未知</span>
     {%- endif -%}
@@ -93,6 +95,7 @@
             <button type="button" class="chip" data-filter="pe">PE</button>
             <button type="button" class="chip" data-filter="pb">PB</button>
             <button type="button" class="chip" data-filter="indicator">指标</button>
+            <button type="button" class="chip" data-filter="strategy">小熊策略</button>
         </div>
         <span class="spacer"></span>
         <select class="select" data-perpage>
@@ -116,7 +119,7 @@
         <div class="tl-item {{ 'is-warn' if alarm.alarm_type == 'sell' else 'is-up' if alarm.alarm_type == 'price' else 'is-down' if alarm.alarm_type in ['pe', 'pb'] else '' }}"
              data-type="{{ alarm.alarm_type or 'unknown' }}">
             <span class="tl-dot">
-                <svg width="13" height="13"><use href="#i-{{ 'trend-down' if alarm.alarm_type == 'price' else 'alert' if alarm.alarm_type == 'sell' else 'gauge' if alarm.alarm_type in ['pe','pb'] else 'chart' if alarm.alarm_type == 'indicator' else 'bell' }}"/></svg>
+                <svg width="13" height="13"><use href="#i-{{ 'trend-down' if alarm.alarm_type == 'price' else 'alert' if alarm.alarm_type == 'sell' else 'gauge' if alarm.alarm_type in ['pe','pb'] else 'chart' if alarm.alarm_type == 'indicator' else 'scale' if alarm.alarm_type == 'strategy' else 'bell' }}"/></svg>
             </span>
             <div>
                 <div class="tl-title">

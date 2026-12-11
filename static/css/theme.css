@@ -531,9 +531,19 @@ tbody tr:hover .row-ai:hover { color: var(--ai-hue); }
    通用表格是 1160px，这里用独立类名，不影响指标监控 / 告警历史等页面。 */
 table.table-orders { min-width: 1292px; }
 
-/* 指标监控七列全定宽（colgroup：300 + 860 = 1160），min-width 同样等于定宽之和——
+/* 指标监控八列全定宽（colgroup：300 + 860 + 90 操作列 = 1250），min-width 同样等于定宽之和——
    窗口再窄也只是横向滚动，不会反向压列宽把「组合信号」/ 标的名称挤没。 */
-table.table-indicator { min-width: 1160px; }
+table.table-indicator { min-width: 1270px; }
+
+/* 指标监控页 · 单标的阈值弹窗（006）：mask + 居中卡片，z-index 压在全局 tooltip 之下侧栏之上 */
+.ind-modal-mask { position: fixed; inset: 0; z-index: 300; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(8, 12, 20, .55); }
+.ind-modal-mask[hidden] { display: none; }
+.ind-modal { width: 560px; max-width: 100%; max-height: 88vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--border-soft); border-radius: var(--radius); box-shadow: var(--shadow); padding: 20px; }
+.ind-modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.ind-modal-head .btn { font-size: 16px; line-height: 1; padding: 4px 10px; }
+.ind-modal .section-title { margin: 14px 0 10px; }
+.ind-modal-msg { margin-top: 14px; padding: 10px 13px; border-radius: var(--radius-sm); background: var(--info-soft); color: var(--text-2); font-size: 12.5px; }
+.ind-modal-msg.error { background: var(--down-soft); color: var(--down); }
 
 .signal { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 7px; font-size: 12px; font-weight: 600; }
 .signal.golden { background: var(--up-soft); color: var(--up); }
@@ -769,6 +779,13 @@ tbody tr:hover .row-actions { opacity: 1; }
 .ind-dots .ind-dot:nth-child(2) { --dot-c: var(--accent); }   /* 52 周回撤 */
 .ind-dots .ind-dot:nth-child(3) { --dot-c: var(--info); }     /* 20 日跑输 */
 .ind-dots .ind-dot:nth-child(4) { --dot-c: var(--up); }       /* 5 日倍数 */
+/* 010 选股策略页：估值组/超跌组各自成串点阵，位置色会撞车，改用语义类上色 */
+.ind-dots .ind-dot.dot-pe { --dot-c: var(--violet); }   /* PE 历史分位 */
+.ind-dots .ind-dot.dot-pb { --dot-c: var(--accent); }  /* PB 历史分位 */
+.ind-dots .ind-dot.dot-pcf { --dot-c: var(--info); }   /* PCF 历史分位（V3） */
+.ind-dots .ind-dot.dot-s1 { --dot-c: var(--up); }      /* 回撤+反弹 */
+.ind-dots .ind-dot.dot-s2 { --dot-c: var(--down); }    /* 20 日跑输 */
+.ind-dots .ind-dot.dot-s3 { --dot-c: #e11d48; }        /* 5 日恐慌 */
 .ind-dot:hover { border-color: var(--dot-c); }
 .ind-dot.on { background: var(--dot-c); border-color: transparent; animation: ind-dot-breathe 2.2s ease-in-out infinite; }
 /* 依次错开相位，四颗点此起彼伏而不是同步闪 */
@@ -793,6 +810,10 @@ tbody tr:hover .row-actions { opacity: 1; }
   opacity: 0; transform: translateY(3px); transition: .14s var(--ease);
 }
 .ind-tip.show { opacity: 1; transform: translateY(0); }
+
+/* 010 策略结论列：双组「命中进度」复用 range52-* 轨道（与指标监控 52 周区间同款），
+   点 = 当前命中位置，mark = 达标刻度线；组达标点变绿 */
+.range52-dot.pass { background: var(--up); box-shadow: 0 0 0 3px var(--up-soft); }
 @media (prefers-reduced-motion: reduce) {
   .ind-dot.on { animation: none; }
 }

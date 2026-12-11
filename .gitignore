@@ -38,6 +38,10 @@ gunicorn_access.log
 htmlcov/
 .cache/
 
+# --- 数据清理备份 ---
+# 清理受污染历史行前导出的库内快照（含真实持仓与行情数据），仅供本地回溯，不入库
+backups/
+
 # --- 编辑器 / IDE / 系统 ---
 .idea/
 .vscode/

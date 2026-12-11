@@ -13,6 +13,7 @@ import logging
 from config import Config
 from models.base import BaseModel
 from utils import ai_client
+from utils.access import build_owner_where
 
 logger = logging.getLogger(__name__)
 
@@ -209,20 +210,24 @@ class StockAiReport(BaseModel):
         return cls._rows_to_dicts(rows)[0] if rows else None
 
     @classmethod
-    def list_recent(cls, limit=5):
+    def list_recent(cls, limit=5, owner_user_id=None):
         """
         跨标的最近 N 条记录（含标的名称 / 代码），用于 AI 页「最近分析」快捷入口。
 
+        :param owner_user_id: `owner_scope()` 的返回值；普通用户只能看到自己名下的
+                              标的分析，管理员传 None 看全量，NO_ACCESS 查不到任何行。
         :return: [{'id', 'stock_master_id', 'verdict', 'created_at', 'stock_name', 'stock_code'}, ...]；
                  查询失败返回空列表
         """
+        where, params = build_owner_where(owner_user_id, alias='m')
         query = ("SELECT r.id, r.stock_master_id, r.verdict, r.confidence, r.created_at, "
                  "m.stock_name, m.stock_code "
                  "FROM stock_ai_report r "
                  "JOIN stock_master m ON m.id = r.stock_master_id "
-                 "ORDER BY r.created_at DESC, r.id DESC LIMIT %s")
+                 + ("WHERE " + where + " " if where else "")
+                 + "ORDER BY r.created_at DESC, r.id DESC LIMIT %s")
         try:
-            rows = cls.execute_query(query, (max(1, int(limit or 1)),))
+            rows = cls.execute_query(query, tuple(params) + (max(1, int(limit or 1)),))
         except Exception:
             logger.exception('查询最近 AI 记录失败')
             return []

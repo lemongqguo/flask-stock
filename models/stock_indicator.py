@@ -12,7 +12,6 @@
 本模块刻意**不 import pandas**：Pandas 只在 K 线采集（`models/stock_kline.py`）里用到，
 这里直接读 `pysnowball` 的原始 dict 即可，指标计算也能保持可单测。
 """
-import datetime
 import logging
 
 import pysnowball as ball
@@ -26,6 +25,7 @@ from utils.indicator_rules import (
 )
 from utils.snowball_errors import describe as describe_xueqiu_error
 from utils.snowball_errors import parse_xueqiu_error
+from utils.trading_time import snowball_trade_date
 
 logger = logging.getLogger(__name__)
 
@@ -304,7 +304,7 @@ class StockBenchKline(BaseModel):
             except (TypeError, ValueError):
                 continue
             # 雪球时间戳单位为毫秒
-            trade_date = datetime.date.fromtimestamp(ts / 1000)
+            trade_date = snowball_trade_date(ts)
             rows.append((trade_date, close))
         return rows
 

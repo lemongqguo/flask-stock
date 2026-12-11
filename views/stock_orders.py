@@ -3,6 +3,7 @@
 """
 import logging
 import math
+import re
 import threading
 import time
 
@@ -17,6 +18,7 @@ from models.stock_kline import StockKline
 from models.stock_master import StockMaster
 from models.stock_pb import StockPb
 from models.stock_pe import StockPe
+from models.stock_valuation import StockStrategy, StockStrategyConfig
 from models.stock_warehouse import StockWarehouse
 from utils.decorators import login_required
 from utils.access import can_manage, owner_scope
@@ -26,11 +28,54 @@ from utils.indicator_rules import (
     is_combo_hit,
     is_low_drawdown_hit,
 )
+from utils.strategy_rules import DEFAULT_PARAMS, market_label
 
 logger = logging.getLogger(__name__)
 
 # 创建订单蓝图
 stock_bp = Blueprint('stock', __name__)
+
+# 订单表单的数值字段统一校验：这些值最终都会成为告警阈值 / 目标价，
+# 负数、NaN、inf、1e308 一旦入库就会让"当前价 >= 阈值"之类判定恒成立或溢出。
+# 留空是合法的（NULL = 未设置），填了就必须是有限非负数。
+FORM_NUMBER_FIELDS = (
+    'target_pettm', 'target_pb', 'dividend_yield', 'sell_rate',
+    'stock_valueone', 'stock_valuetwo', 'stock_valuethree',
+    'pe_valueone', 'pe_valuetwo', 'pe_valuethree',
+    'pb_valueone', 'pb_valuetwo', 'pb_valuethree',
+)
+MAX_FORM_NUMBER = 1e9
+VALID_STATUSES = ('active', 'inactive')
+
+
+def _validate_form_numbers():
+    """校验本表单里出现的所有数值字段原始值；返回错误文案列表。"""
+    errors = []
+    for field in FORM_NUMBER_FIELDS:
+        raw = (request.form.get(field) or '').strip()
+        if not raw:
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            errors.append('%s 不是合法数字' % field)
+            continue
+        if not math.isfinite(value) or value < 0 or value > MAX_FORM_NUMBER:
+            errors.append('%s 需为 0 ~ %g 之间的有限数值' % (field, MAX_FORM_NUMBER))
+    return errors
+
+
+def _validate_stock_identity(name, code):
+    """订单名称 / 代码的格式校验：代码会被送进雪球、腾讯、东财行情接口。"""
+    name = (name or '').strip()
+    code = (code or '').strip()
+    if not name or not code:
+        return '订单名称和订单代码为必填项。'
+    if len(name) > 100 or len(code) > 32:
+        return '订单名称或订单代码过长。'
+    if not re.fullmatch(r'[A-Za-z0-9.]+', code):
+        return '订单代码只能包含字母、数字和点号。'
+    return None
 
 @stock_bp.route('/')
 @login_required
@@ -114,14 +159,16 @@ def create_stock():
     """
     if request.method == 'POST':
         # 获取表单数据
-        stock_name = request.form['stock_name']
-        stock_code = request.form['stock_code']
+        stock_name = (request.form.get('stock_name') or '').strip()
+        stock_code = (request.form.get('stock_code') or '').strip()
         target_pettm = request.form.get('target_pettm', type=float)
         target_pb = request.form.get('target_pb', type=float)
-        
-        # 验证必要字段
-        if not stock_name or not stock_code:
-            flash('订单名称和订单代码为必填项。', 'error')
+
+        # 身份与数值字段先整体校验，非法值一律不落库（阈值会被监控循环反复使用）
+        identity_error = _validate_stock_identity(stock_name, stock_code)
+        number_errors = _validate_form_numbers()
+        if identity_error or number_errors:
+            flash('；'.join(([identity_error] if identity_error else []) + number_errors), 'error')
             return render_template('stock_order_form.html', form_action='create')
         
         # 检查订单代码是否已存在。**限定在自己名下**：同一代码允许被不同用户各持有一条
@@ -230,19 +277,25 @@ def edit_stock(id):
     
     if request.method == 'POST':
         # 获取表单数据
-        stock_name = request.form['stock_name']
-        stock_code = request.form['stock_code']
+        stock_name = (request.form.get('stock_name') or '').strip()
+        stock_code = (request.form.get('stock_code') or '').strip()
         target_pettm = request.form.get('target_pettm', type=float)
         target_pb = request.form.get('target_pb', type=float)
         status = request.form.get('status', 'active')
-        
-        # 验证必要字段
-        if not stock_name or not stock_code:
-            flash('订单名称和订单代码为必填项。', 'error')
+
+        # 身份、数值、状态全部先校验：status 是 ENUM 列，非法值在严格模式下写库直接失败
+        identity_error = _validate_stock_identity(stock_name, stock_code)
+        number_errors = _validate_form_numbers()
+        if status not in VALID_STATUSES:
+            number_errors.append('订单状态只能是 active 或 inactive')
+        if identity_error or number_errors:
+            flash('；'.join(([identity_error] if identity_error else []) + number_errors), 'error')
             return render_template('stock_order_form.html', form_action='edit', **_form_context(stock))
-        
-        # 检查订单代码是否与其他记录冲突
-        existing_stock = StockMaster.get_by_stock_code(stock_code, owner_user_id=session['user_id'])
+
+        # 检查订单代码是否与其他记录冲突。查重范围必须是**目标订单归属人**
+        # （管理员编辑他人订单时，用当前登录者的 scope 会漏判重复代码）。
+        owner_id = stock.get('user_id') if isinstance(stock, dict) else getattr(stock, 'user_id', None)
+        existing_stock = StockMaster.get_by_stock_code(stock_code, owner_user_id=owner_id)
         if existing_stock and existing_stock.id != id:
             flash('订单代码已存在，请使用其他订单代码。', 'error')
             return render_template('stock_order_form.html', form_action='edit', **_form_context(stock))
@@ -430,6 +483,20 @@ INDICATOR_THRESHOLD_FIELDS = (
     ('rs5_min_bench_drop_pct', '基准最小跌幅', 0, 100),
 )
 
+# 选股策略个股覆盖字段：(字段名, 标签, 下限, 上限)。
+# 整数型门槛（min_history_days / val_min_hits / short_min_hits / rel_weak_window）
+# 留全局统一不改——结构变更成本高，个股改门槛容易出意料外行为。
+STRATEGY_PARAM_FIELDS = (
+    ('cheap_percentile', '估值便宜分位', 0.1, 99),
+    ('drawdown_normal_pct', 'A股回撤阈值(%)', 0.1, 100),
+    ('drawdown_global_pct', '全球标的回撤阈值(%)', 0.1, 100),
+    ('rebound_confirm_pct', '反弹确认(%)', 0.1, 100),
+    ('rel_weak_pct', '20日跑输基准(百分点)', 0.1, 100),
+    ('panic_k', '恐慌波动倍数', 0.1, 20),
+    ('panic_window', '恐慌观察窗口(日)', 1, 30),
+    ('panic_vol_lookback', '波动基准窗口(日)', 5, 250),
+)
+
 
 def _global_indicator_thresholds():
     """
@@ -440,6 +507,18 @@ def _global_indicator_thresholds():
     values = {}
     for key, _label, _low, _high in INDICATOR_THRESHOLD_FIELDS:
         values[key] = getattr(Config, 'IND_' + key.upper(), DEFAULT_THRESHOLDS[key])
+    return values
+
+
+def _global_strategy_params():
+    """
+    全局策略参数：`config.VAL_*`，缺失时用 `utils.strategy_rules.DEFAULT_PARAMS` 兜底。
+
+    与 `_global_indicator_thresholds` 同理做成函数（010 选股策略页面展示用）。
+    """
+    values = {}
+    for key in DEFAULT_PARAMS:
+        values[key] = getattr(Config, 'VAL_' + key.upper(), DEFAULT_PARAMS[key])
     return values
 
 
@@ -457,6 +536,33 @@ def _parse_indicator_thresholds():
         raw = (request.form.get(key) or '').strip()
         if raw == '':
             payload[key] = None  # None → 数据库列写 NULL → 继承全局
+            continue
+        try:
+            value = float(raw)
+        except ValueError:
+            errors.append(f'{label}必须是数字')
+            continue
+        if value < low or value > high:
+            errors.append(f'{label}需在 {low} ~ {high} 之间')
+            continue
+        payload[key] = value
+    return payload, errors
+
+
+def _parse_strategy_params():
+    """
+    解析「选股策略」个股参数覆盖表单。
+
+    **留空 = 继承全局**（写 NULL），与 `stock_strategy_config` 的语义一致；
+    越界或非法数值不落库，直接回错误提示。
+
+    :return: (payload, errors)
+    """
+    payload, errors = {}, []
+    for key, label, low, high in STRATEGY_PARAM_FIELDS:
+        raw = (request.form.get(key) or '').strip()
+        if raw == '':
+            payload[key] = None  # NULL → 全局
             continue
         try:
             value = float(raw)
@@ -523,6 +629,8 @@ def indicator_list():
 
     stock_ids = [stock['id'] for stock in stocks]
     latest_rows = StockIndicator.get_latest_batch(stock_ids)
+    # 单标的阈值覆盖（弹窗回填用），一次 IN 查询取回，避免逐标 N+1
+    config_map = StockIndicatorConfig.get_map(stock_ids)
 
     rows = []
     summary = {'total': total_count, 'collected': 0, 'combo_hits': 0,
@@ -570,10 +678,111 @@ def indicator_list():
         total_pages=total_pages,
         total_count=total_count,
         global_thresholds=_global_indicator_thresholds(),
+        config_map=config_map,
         ind_enabled=getattr(Config, 'IND_ENABLED', True),
         # 与监控发信/采集同源：账户设置 > IND_BENCH > 沪深300
         bench_code=resolve_bench_code(),
         cooldown_hours=getattr(Config, 'IND_COOLDOWN_HOURS', 24),
+    )
+
+
+@stock_bp.route('/strategy')
+@login_required
+def strategy_list():
+    """
+    选股策略总览（010 估值+超跌双层选股）：每个标的最新一条策略快照 + 双层结论。
+
+    只读的最新快照，不触发任何行情请求；缺数据的标的显示为「未采集」，
+    估值历史不足 1 年（约 250 个交易日）的标的显示「历史不足」——
+    这是冷启动期的预期状态（估值组整组判 False），不是故障。
+
+    分页与订单/指标列表同口径（`?page=` / `?per_page=`，默认每页 10 条）。
+    KPI 里只有「监控标的」是全量，命中 / 历史不足是**本页**口径。
+    """
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 10, type=int)
+    search_query = request.args.get('search', '', type=str).strip()
+    if per_page not in (5, 10, 20, 50):
+        per_page = 10
+
+    try:
+        stocks, total_count = StockMaster.get_all(owner_user_id=owner_scope(),
+                                                  page=page, per_page=per_page,
+                                                  search_query=search_query or None)
+    except Exception:
+        logger.exception('加载选股策略列表失败')
+        flash('加载订单列表失败，请稍后重试。', 'error')
+        stocks, total_count = [], 0
+
+    total_pages = math.ceil(total_count / per_page) if per_page else 0
+
+    stock_ids = [stock['id'] for stock in stocks]
+    latest_rows = StockStrategy.get_latest_batch(stock_ids)
+    # 行内弹窗回填用，一次 IN 查询，避免逐标 N+1
+    pe_map = StockPe.get_map(stock_ids)
+    pb_map = StockPb.get_map(stock_ids)
+    config_map = StockIndicatorConfig.get_map(stock_ids)
+    strategy_map = StockStrategyConfig.get_map(stock_ids)
+
+    rows = []
+    summary = {'total': total_count, 'collected': 0, 'combo_hits': 0,
+               'history_short': 0, 'latest_date': None}
+    is_admin = session.get('role') == 'admin'
+    current_user_id = session.get('user_id')
+    params = _global_strategy_params()
+    for stock in stocks:
+        stock['show_owner_marker'] = (
+            is_admin
+            and stock.get('user_id') is not None
+            and stock['user_id'] != current_user_id
+        )
+        strategy = latest_rows.get(stock['id'])
+        if not strategy:
+            rows.append({'stock': stock, 'strategy': None})
+            continue
+
+        summary['collected'] += 1
+        combo = bool(strategy.get('combo'))
+        if combo:
+            summary['combo_hits'] += 1
+        # 历史不足（估值组前置门槛未过）单独计数：冷启动期多数标的处于该状态
+        if (strategy.get('history_days') is not None
+                and (strategy.get('history_days') or 0) < params.get('min_history_days')):
+            summary['history_short'] += 1
+
+        trade_date = strategy.get('trade_date')
+        trade_date_text = trade_date.strftime('%Y-%m-%d') if hasattr(trade_date, 'strftime') \
+            else str(trade_date or '')
+        if trade_date_text and trade_date_text > (summary['latest_date'] or ''):
+            summary['latest_date'] = trade_date_text
+
+        rows.append({'stock': stock, 'strategy': strategy,
+                     'combo': combo, 'trade_date_text': trade_date_text})
+
+    return render_template(
+        'strategy_list.html',
+        rows=rows,
+        summary=summary,
+        page=page,
+        per_page=per_page,
+        search_query=search_query,
+        total_pages=total_pages,
+        total_count=total_count,
+        global_params=params,
+        val_enabled=getattr(Config, 'VAL_ENABLED', True),
+        # 与监控判定同源：账户设置 > IND_BENCH > 沪深300
+        bench_code=resolve_bench_code(),
+        cooldown_hours=getattr(Config, 'VAL_COOLDOWN_HOURS', 24),
+        market_label=market_label,
+        # 行内弹窗回填用
+        pe_map=pe_map,
+        pb_map=pb_map,
+        config_map=config_map,
+        strategy_map=strategy_map,
+        # 指标阈值弹窗占位提示需要全局 IND_* 阈值
+        global_thresholds=_global_indicator_thresholds(),
+        # 选股策略弹窗占位提示需要全局 VAL_* 参数
+        global_strategy_params=params,
     )
 
 
@@ -591,8 +800,23 @@ def alarm_settings():
         # stock_id 由客户端表单提供，更要先验身再动手。
         target = StockMaster.get_by_id(stock_id) if stock_id else None
         if not target or not can_manage(target):
+            # 指标监控页弹窗走 fetch 提交：回 JSON 状态码，避免把 302 误当成功
+            if request.headers.get('X-Requested-With') == 'fetch':
+                return jsonify({'ok': False, 'message': '订单不存在或无权修改其告警设置。'}), 403
             flash('订单不存在或无权修改其告警设置。', 'error')
             return redirect(url_for('stock.alarm_settings'))
+
+        # warehouse / pe / pb 三个分支的数值字段会直接成为告警阈值：先整体校验，
+        # 负数 / NaN / inf / 超大数一律拒绝，不要等监控循环拿去判定才出问题。
+        if alarm_type in ('warehouse', 'pe', 'pb'):
+            number_errors = _validate_form_numbers()
+            if number_errors:
+                message = '；'.join(number_errors)
+                if request.headers.get('X-Requested-With') == 'fetch':
+                    return jsonify({'ok': False, 'message': message}), 400
+                flash(message, 'error')
+                return redirect(url_for('stock.alarm_settings', stock_id=stock_id)
+                                if stock_id else url_for('stock.alarm_settings'))
 
         if alarm_type == 'warehouse':
             dividend_yield = request.form.get('dividend_yield', type=float)
@@ -626,6 +850,9 @@ def alarm_settings():
                     stock_valuethree=stock_valuethree,
                     memo=memo
                 )
+            if request.headers.get('X-Requested-With') == 'fetch':
+                return jsonify({'ok': True, 'message': '持仓估值参数保存成功！'}), 200
+            flash('持仓估值参数保存成功！', 'success')
         elif alarm_type == 'pe':
             pe_valueone = request.form.get('pe_valueone', type=float)
             pe_valuetwo = request.form.get('pe_valuetwo', type=float)
@@ -652,6 +879,9 @@ def alarm_settings():
                     pe_valuethree=pe_valuethree,
                     memo=pe_memo
                 )
+            if request.headers.get('X-Requested-With') == 'fetch':
+                return jsonify({'ok': True, 'message': 'PE 估值设置保存成功！'}), 200
+            flash('PE 估值设置保存成功！', 'success')
         elif alarm_type == 'pb':
             pb_valueone = request.form.get('pb_valueone', type=float)
             pb_valuetwo = request.form.get('pb_valuetwo', type=float)
@@ -678,23 +908,57 @@ def alarm_settings():
                     pb_valuethree=pb_valuethree,
                     memo=pb_memo
                 )
+            if request.headers.get('X-Requested-With') == 'fetch':
+                return jsonify({'ok': True, 'message': 'PB 估值设置保存成功！'}), 200
+            flash('PB 估值设置保存成功！', 'success')
         elif alarm_type == 'indicator':
             # 指标阈值：留空 = 继承全局；非法值不落库，直接回 error 提示
             payload, errors = _parse_indicator_thresholds()
             if not stock_id:
                 errors.insert(0, '缺少标的，无法保存指标阈值')
             if errors:
-                flash('指标告警阈值未保存：' + '；'.join(errors), 'error')
+                ok, message, status = False, '指标告警阈值未保存：' + '；'.join(errors), 400
             elif StockIndicatorConfig.upsert(stock_id, **payload):
-                flash('指标告警阈值保存成功！留空项继承全局默认。', 'success')
+                ok, message, status = True, '指标告警阈值保存成功！留空项继承全局默认。', 200
             else:
-                flash('指标告警阈值保存失败，请稍后重试。', 'error')
+                ok, message, status = False, '指标告警阈值保存失败，请稍后重试。', 500
+            # 指标监控页弹窗用 fetch 提交：回 JSON 不跳转，结果由页面内提示
+            if request.headers.get('X-Requested-With') == 'fetch':
+                return jsonify({'ok': ok, 'message': message}), status
+            flash(message, 'success' if ok else 'error')
             # 回到「指标告警」页签本身，保存后不要跳回价格页签
             if stock_id:
                 return redirect(url_for('stock.alarm_settings', stock_id=stock_id, tab='indicator'))
             return redirect(url_for('stock.alarm_settings', tab='indicator'))
-        
-        flash('告警设置保存成功！', 'success')
+
+        elif alarm_type == 'strategy':
+            # 选股策略个股参数覆盖：留空=继承全局；非法值不落库
+            payload, errors = _parse_strategy_params()
+            if not stock_id:
+                errors.insert(0, '缺少标的，无法保存策略参数')
+            if errors:
+                ok, message, status = False, '小熊策略参数未保存：' + '；'.join(errors), 400
+            elif StockStrategyConfig.upsert(stock_id, **payload):
+                ok, message, status = True, '小熊策略参数保存成功！留空项继承全局默认。', 200
+            else:
+                ok, message, status = False, '小熊策略参数保存失败，请稍后重试。', 500
+            if request.headers.get('X-Requested-With') == 'fetch':
+                return jsonify({'ok': ok, 'message': message}), status
+            flash(message, 'success' if ok else 'error')
+            if stock_id:
+                return redirect(url_for('stock.strategy_list'))
+            return redirect(url_for('stock.strategy_list'))
+
+        else:
+            # 未知 alarm_type：所有分支都没命中，什么都没写库，绝不能提示"保存成功"
+            message = '未知的告警类型，未保存任何设置。'
+            if request.headers.get('X-Requested-With') == 'fetch':
+                return jsonify({'ok': False, 'message': message}), 400
+            flash(message, 'error')
+            return redirect(url_for('stock.alarm_settings', stock_id=stock_id)
+                            if stock_id else url_for('stock.alarm_settings'))
+
+        # warehouse / pe / pb 分支已各自 flash 过具体文案，不再补一条重复的泛化提示
         # 如果有指定的股票ID，重定向回该股票的告警设置页面
         if stock_id:
             return redirect(url_for('stock.alarm_settings', stock_id=stock_id))
@@ -931,8 +1195,10 @@ def api_kline_data(stock_id):
             'klines': klines
         })
     
-    except Exception as e:
+    except Exception:
+        # 异常原文（SQL / 连接串 / 驱动细节）只进日志，不回显给浏览器
+        logger.exception('获取 K 线数据失败: stock_id=%s', stock_id)
         return jsonify({
             'success': False,
-            'error': str(e)
+            'error': '获取K线数据失败，请稍后重试'
         }), 500

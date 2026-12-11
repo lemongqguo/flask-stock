@@ -668,6 +668,16 @@ else:
 | `IND_RS5_MIN_DROP_PCT` / `IND_RS5_MIN_BENCH_DROP_PCT` | 5 日倍数护栏：个股 / 基准最小跌幅（006） | `3.0` / `0.5` |
 | `IND_COOLDOWN_HOURS` | 指标类告警冷却小时数（006） | `24` |
 | `IND_BENCH_WINDOW_DAYS` | 基准日线采集窗口（自然日，006） | `40` |
+| `VAL_ENABLED` | 选股策略总开关（010） | `1` |
+| `VAL_MIN_HISTORY_DAYS` | 估值历史最短交易日数，不足整组不判（010） | `250`（约 1 年） |
+| `VAL_CHEAP_PERCENTILE` | 自身历史最便宜百分位区间（010） | `10.0` |
+| `VAL_MIN_HITS` / `VAL_SHORT_MIN_HITS` | 估值组 / 超跌组命中条数（010） | `2` / `2` |
+| `VAL_DRAWDOWN_NORMAL_PCT` / `VAL_DRAWDOWN_GLOBAL_PCT` | 普通 / 全球标的回撤阈值（010） | `30.0` / `25.0` |
+| `VAL_REBOUND_CONFIRM_PCT` | 低点反弹确认幅度（010） | `5.0` |
+| `VAL_REL_WEAK_WINDOW` / `VAL_REL_WEAK_PCT` | 20 日跑输窗口与百分点（010） | `20` / `15.0` |
+| `VAL_PANIC_WINDOW` / `VAL_PANIC_VOL_LOOKBACK` / `VAL_PANIC_K` | 恐慌窗口 / σ 基准窗口 / 波动倍数（010） | `5` / `60` / `2.0` |
+| `VAL_COOLDOWN_HOURS` | 策略命中告警冷却小时数（010） | `24` |
+| `VAL_HISTORY_LIMIT` / `VAL_KLINE_LIMIT` | 估值历史 / 收盘价每次拉取条数（010） | `320` / `80` |
 | `AI_ENABLED` | AI 分析总开关（007） | `0`（默认关闭） |
 | `AI_API_BASE` | OpenAI 兼容接口 Base URL，末尾不带斜杠（007） | 无 |
 | `AI_MODEL` | 默认模型：单个 ID 或逗号 / 分号分隔清单（**第一项 = 默认**）（007） | 无 |

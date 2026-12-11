@@ -8,15 +8,7 @@
 """
 import time
 
-from utils.trading_time import describe_session, is_trading_day
-
-# 交易时段键 → 展示文案
-SESSION_LABELS = {
-    'morning': '早盘交易中',
-    'afternoon': '午盘交易中',
-    'noon': '午间休市',
-    'closed': '已收盘',
-}
+from utils.trading_time import describe_session, is_trading_day, active_markets_summary
 
 
 def format_duration(seconds):
@@ -77,11 +69,10 @@ def build_system_status(monitor):
         status = {}
 
     running = bool(status.get('running'))
+    # 交易时段文案：多市场汇总（A股/港股/美股各自活跃时同时列出）
+    # 示例输出："A股 + 港股 午盘交易中" / "美股 盘交易中" / "非交易日" / "已收盘"
     session_key = status.get('session') or describe_session()
-    if session_key == 'closed' and not is_trading_day():
-        session_text = '非交易日'
-    else:
-        session_text = SESSION_LABELS.get(session_key, '—')
+    session_text = active_markets_summary()
 
     cooldown_seconds = status.get('cooldown_seconds')
     try:

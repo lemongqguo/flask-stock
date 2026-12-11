@@ -25,6 +25,8 @@ from models.account_settings import (
     recipients_for_user,
     resolve_alarm_recipients,
     resolve_bench_code,
+    resolve_bench_for_stock,
+    unique_benches_for_stocks,
 )
 from models.market_turnover import MarketDailyTurnover
 from models.stock_master import StockMaster
@@ -34,12 +36,19 @@ from models.stock_pb import StockPb
 from models.stock_alarm import StockAlarm
 from models.stock_indicator import StockBenchKline, StockIndicator, StockIndicatorConfig
 from models.stock_kline import StockKline
+from models.stock_valuation import (
+    StockStrategy,
+    StockStrategyConfig,
+    StockValuationBackfill,
+    StockValuationHistory,
+)
 from utils.alarm_rules import (
     ALARM_TYPE_INDICATOR,
     ALARM_TYPE_PB,
     ALARM_TYPE_PE,
     ALARM_TYPE_PRICE,
     ALARM_TYPE_SELL,
+    ALARM_TYPE_STRATEGY,
     NOTIFY_FAILED,
     NOTIFY_SENT,
     NOTIFY_SKIPPED,
@@ -64,10 +73,20 @@ from utils.indicator_rules import (
     is_low_drawdown_hit,
     n_day_return,
 )
+from utils.strategy_rules import (
+    DEFAULT_PARAMS,
+    SUBTYPE_COMBO as STRATEGY_SUBTYPE_COMBO,
+    build_strategy_alarm,
+    is_global_code,
+)
 from utils.mail_sender import send_mail
 from utils.snowball_errors import describe as describe_xueqiu_error
 from utils.snowball_errors import parse_xueqiu_error, should_backoff
-from utils.trading_time import describe_session, is_trading_time
+from utils.trading_time import (
+    describe_session,
+    is_trading_time,
+    is_trading_time_for_stock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,16 +107,37 @@ class StockMonitor:
         # （测试用的最小配置对象可能不含指标项，故走 getattr 兜底）
         indicator_hours = getattr(self.config, 'IND_COOLDOWN_HOURS', 24)
         self._indicator_throttle = AlarmThrottle(cooldown_seconds=max(0, int(indicator_hours)) * 3600)
+        # 选股策略类独立冷却（默认 24h，010）：估值便宜+超跌同样是持续状态，与指标同理走长冷却
+        strategy_hours = getattr(self.config, 'VAL_COOLDOWN_HOURS', 24)
+        self._strategy_throttle = AlarmThrottle(cooldown_seconds=max(0, int(strategy_hours)) * 3600)
         # 雪球退避：Token 失效/限流期间不再请求，避免无谓消耗与日志刷屏
         self._xueqiu_backoff_until = 0.0
         self._xueqiu_backoff_reason = ''
+        # --- 全局速率限制（2026-12-08）---
+        # 线程池 MONITOR_MAX_WORKERS 个 worker 并发 fetch，每个 worker 内部 sleep
+        # 30~300s 但**彼此独立**——雪球端实际看到的是「每隔 30~300s 来一批 N 个」
+        # 而不是「每隔 30~300s 来 1 个」。加一个全局速率锁，所有 worker 共享同一
+        # 条节流队列，保证雪球/降级源请求之间至少有 min_delay 间隔，不会被风控。
+        self._xueqiu_rate_lock = threading.Lock()
+        self._xueqiu_next_fetch_at = 0.0   # monotonic，下一个请求最早可发时间
+        self._fallback_rate_lock = threading.Lock()
+        self._fallback_next_fetch_at = 0.0
 
         # 线程池复用并在停止时 shutdown(wait=False, cancel_futures=True)：
         # 非 daemon 工作线程会让进程在 Ctrl+C 后卡在 join 上（见 utils/shutdown.py）
         self._executor = None
         self._executor_lock = threading.Lock()
-        # 基准指数日线每交易日只需同步一次，这里记住上次同步日期
-        self._bench_synced_date = None
+        # 基准指数日线每交易日只需同步一次：**按基准代码分别记录**日期。
+        # 原来只有一个 `_bench_synced_date`，任一市场成功即把全部基准标成"今天已同步"，
+        # 同轮失败的恒生/标普当天不再重试，港美股 RS20 整天用陈旧基准。
+        self._bench_synced_dates = {}
+        # 活跃订单取样：靠 `get_active_stocks` 的「最久未被采集优先」排序实现轮转，
+        # 不再维护内存态 offset——内存态在进程重启后会丢，最小 id 会永远排不到
+        # （2026-12-09：id=1 的 PE/PB 停留在 12-08，同代码的 id=95 已到 12-09）。
+        # 排序状态存在 `stock_master.updated_at` 里，重启不丢。
+        # stats 同时被监控主循环、线程池 worker、成交额线程、告警补发线程写入，
+        # `dict[key] += 1` 是读-改-写三步，并发会丢计数，统一走这把锁。
+        self._stats_lock = threading.Lock()
         # 市场成交额自动同步（009，ADR-008）：下次到点时间（monotonic），0 = 启动后首轮即同步
         self._turnover_next_sync_at = 0.0
         self._turnover_last_at = None   # 最近一次自动同步时间（墙钟，供状态展示）
@@ -133,6 +173,11 @@ class StockMonitor:
             'alarm_retry': None,
             'quote_fallback': 0,
         }
+
+    def _bump_stat(self, key, delta=1):
+        """线程安全地累加统计计数（主循环 + worker 线程并发写）。"""
+        with self._stats_lock:
+            self.stats[key] = self.stats.get(key, 0) + delta
 
     # ------------------------------------------------------------------
     # 雪球退避
@@ -294,18 +339,58 @@ class StockMonitor:
     # ------------------------------------------------------------------
     # 数据获取
     # ------------------------------------------------------------------
-    def _fetch_delay_range(self):
+    def _fetch_delay_range(self, stock_code=None):
         """
-        本轮每只标的拉取前的节流区间（秒）。
+        本轮某只标的拉取前的节流区间（秒）。
 
-        交易时段用 `FETCH_MIN_DELAY~FETCH_MAX_DELAY`（默认 30~300s）；
-        非交易时段用 `MONITOR_OFF_HOURS_FETCH_MIN_DELAY~MAX`（默认 60~300s）——
-        收盘后价格不变，拉慢一点即可，但**照旧要拉**（当天收盘价 / 当日 K 线靠它补上）。
+        按股票所属市场的交易时段判定：
+          - A股 SH/SZ → 09:30-11:30 + 13:00-15:00
+          - 港股 5位数字 → 09:30-12:00 + 13:00-16:00
+          - 美股 纯字母/.USOF → 21:30-04:00 BJ（夏令时 20:30-03:00）
+        各市场在自己的活跃时段用紧节流（8~15s），非活跃时段松节流（60~300s）。
         """
-        if is_trading_time():
+        if stock_code and is_trading_time_for_stock(stock_code):
             return self.config.FETCH_MIN_DELAY, self.config.FETCH_MAX_DELAY
         return (self.config.MONITOR_OFF_HOURS_FETCH_MIN_DELAY,
                 self.config.MONITOR_OFF_HOURS_FETCH_MAX_DELAY)
+
+    def _global_throttle(self, rate_lock, next_fetch_attr, low, high):
+        """
+        全局速率限制：多线程共享同一节流队列。
+
+        为什么必须全局——线程池 MONITOR_MAX_WORKERS 个 worker 并发 fetch，之前每个
+        worker 自己 sleep 30~300s（per-thread 节流），但它们几乎同时起跑，雪球端
+        实际看到的是「每隔 30~300s 来一批 N 个」——完全达不到限频效果。
+
+        语义：所有 worker 在 rate_lock 上排队。拿到锁的线程：
+          1. 看 next_fetch_at，如果还没到就 sleep 到那个时间
+          2. 把 next_fetch_at 推进 random.uniform(low, high) 秒
+          3. 释放锁，去发请求
+
+        这样雪球端看到的就是「每隔 low~high 秒来 1 个」，达到真正的串行限频。
+
+        :param rate_lock:   threading.Lock()，所有同类型请求共享
+        :param next_fetch_attr: 字符串，self 上存"下一个请求可发时间"的属性名
+        :param low/high:    节流区间（秒）
+        :return: True=正常放行；False=休眠期间收到停止信号，应尽快退出
+        """
+        low = max(0.0, float(low))
+        high = max(low, float(high))
+        with rate_lock:
+            now = time.monotonic()
+            next_at = getattr(self, next_fetch_attr, 0.0)
+            wait = max(0.0, next_at - now)
+            # 关键：my_next 必须从"自己真正放行的时间点"（now + wait）往后推，
+            # 而不是从"现在读锁的时间点"（now）。否则排队中的线程会被过早放行，
+            # 前一个还没 sleep 完，后一个已经抢到"下一次"的时间戳了——等于节流失效。
+            my_release_at = now + wait
+            my_next = my_release_at + random.uniform(low, high)
+            setattr(self, next_fetch_attr, my_next)
+
+        if wait > 0:
+            if self._sleep(wait):   # 锁外 sleep，让后续线程排队
+                return False
+        return True
 
     def _reset_round_cache(self):
         """
@@ -388,10 +473,11 @@ class StockMonitor:
             return self._fetch_quote_fallback(stock_code)
 
         try:
-            # 节流：规避雪球限流。收盘后区间更长（不再停采，见 2026-10-23 变更）
-            low, high = self._fetch_delay_range()
-            delay = random.uniform(low, high)
-            if self._sleep(delay):
+            # 全局节流：所有 worker 共享同一条排队队列，保证雪球请求之间至少 low 秒间隔。
+            # 之前每个 worker 自己 sleep 30~300s 但彼此独立 → 雪球端每 30~300s 来一批 N 个。
+            low, high = self._fetch_delay_range(stock_code)
+            if not self._global_throttle(
+                    self._xueqiu_rate_lock, '_xueqiu_next_fetch_at', low, high):
                 return None
 
             ball.set_token(token)
@@ -449,7 +535,16 @@ class StockMonitor:
         if not getattr(self.config, 'QUOTE_FALLBACK_ENABLED', True):
             return None
 
-        min_interval = float(getattr(self.config, 'QUOTE_FALLBACK_MIN_INTERVAL', 30) or 0)
+        # config.py 已强制 [1, 300]，这里再 clamp 一次防运行时有人反射改 config
+        min_interval_raw = float(getattr(self.config, 'QUOTE_FALLBACK_MIN_INTERVAL', 30) or 30)
+        min_interval = max(1.0, min(300.0, min_interval_raw))
+
+        # 全局速率限制：所有代码排队，防止并发 worker 同时冲出去打爆降级源
+        if not self._global_throttle(
+                self._fallback_rate_lock, '_fallback_next_fetch_at',
+                min_interval, min_interval * 1.5):   # 轻微抖动避免固定节奏
+            return None
+
         now = time.monotonic()
         with self._fallback_lock:
             last = self._fallback_last_at.get(stock_code, 0.0)
@@ -480,13 +575,13 @@ class StockMonitor:
                 # 网络异常：按源退避，换个源继续（不放弃本轮）
                 with self._fallback_lock:
                     self._fallback_backoff[source] = time.monotonic() + backoff_seconds
-                self.stats['errors'] += 1
+                self._bump_stat('errors')
                 logger.exception('降级行情源 %s 请求失败，退避 %ss stock=%s',
                                  source, backoff_seconds, stock_code)
                 continue
             if not data:
                 continue
-            self.stats['quote_fallback'] += 1
+            self._bump_stat('quote_fallback')
             logger.info(
                 '降级行情[%s] name=%s stockid=%s current=%s pe=%s pb=%s 52W低=%s 52W高=%s',
                 quote_fallback.SOURCE_LABELS.get(source, source),
@@ -560,7 +655,7 @@ class StockMonitor:
             logger.debug('告警处于冷却期，跳过 stock=%s key=%s', stock.stock_code, key)
             return False
 
-        self.stats['alarms'] += 1
+        self._bump_stat('alarms')
         logger.info('触发告警 [%s] %s', key, body)
         alarm_id = StockAlarm.create(
             stock.id, body,
@@ -638,17 +733,22 @@ class StockMonitor:
                                               DEFAULT_THRESHOLDS['rs5_min_bench_drop_pct']),
         }
 
-    def _current_bench_code(self):
+    def _current_bench_code(self, stock_code=None):
         """
-        生效基准指数：账户设置 > 环境变量 IND_BENCH > 沪深300。
+        生效基准指数：按股票代码前缀返回对应市场的指数。
 
-        缓存 60 秒：`_check_indicators` 是每只股票调用一次，不缓存会把一次账户查询放大成 N 次。
-        解析失败（库不可达等）一律回退到环境变量值，绝不让指标判定因为没有基准而停摆。
+        - 传 stock_code（如 SH600000 / HK00700）→ 走 per-stock 映射：
+          SH/SZ → 沪深300，HK → 恒生，美股/未知 → 标普500；
+        - 不传 → 回退账户默认基准（兼容旧调用点与 `_maybe_sync_bench`）。
+
+        不缓存 per-stock 结果（映射是纯函数，查一次 dict 而已）；
+        账户默认基准仍保留 60 秒缓存（避免每只股票放大账户查询）。
         """
+        if stock_code:
+            return resolve_bench_for_stock(stock_code)
         now = time.time()
         if self._bench_code_cache and now - self._bench_code_cached_at < 60:
             return self._bench_code_cache
-
         code = resolve_bench_code(getattr(self.config, 'IND_BENCH', DEFAULT_BENCH_CODE))
         self._bench_code_cache = code
         self._bench_code_cached_at = now
@@ -683,7 +783,7 @@ class StockMonitor:
         try:
             subject, body = build_daily_summary(summary)
         except Exception:
-            self.stats['errors'] += 1
+            self._bump_stat('errors')
             logger.exception('构造每日汇总邮件失败')
             return False
 
@@ -694,42 +794,48 @@ class StockMonitor:
                     status, summary.get('total'))
         return status == NOTIFY_SENT
 
-    def _maybe_sync_bench(self):
+    def _maybe_sync_bench(self, stock_codes=None):
         """
-        同步基准指数日线：**每个交易日一次**（缺数据时立即同步一次）。
+        同步所有**按市场映射得出**的基准指数日线：每个交易日一次。
 
-        相对强弱必须有基准的历史收盘价；同步失败不抛异常，
-        只会导致本轮 rs20 / rs5 因缺少基准数据而不参与判定（006 已知限制）。
+        - stock_codes=None → 回退只同步账户默认基准（兼容无人持有时的兜底）；
+        - 传入 → 先去重得到需同步的基准集合（沪深300/恒生/标普按需），逐个同步。
+
+        同步失败不抛异常——只会导致本轮对应市场的 rs20 / strategy S2 因缺基准
+        数据而不参与判定。
         """
-        if not getattr(self.config, 'IND_ENABLED', True):
-            return False
         if self._xueqiu_backoff_remaining() > 0:
             return False
-        bench_code = self._current_bench_code()
+
+        if stock_codes:
+            benches = unique_benches_for_stocks(stock_codes)
+        else:
+            benches = {self._current_bench_code()}
 
         today = time.strftime('%Y-%m-%d')
-        if self._bench_synced_date == today:
-            return False
+        synced_any = False
+        for bench_code in benches:
+            try:
+                has_data = StockBenchKline.get_latest_trade_date(bench_code) is not None
+            except Exception:
+                self._bump_stat('errors')
+                logger.exception('查询基准日线最新交易日失败 bench=%s', bench_code)
+                continue
+            # 每个基准单独记账：A 股基准同步成功不能掩盖恒生/标普当轮的失败。
+            # 没有历史数据时也不能跳过——今天刚接入的基准必须先拉到第一份数据。
+            if has_data and self._bench_synced_dates.get(bench_code) == today:
+                continue
+            try:
+                saved = StockBenchKline.sync_from_snowball(bench_code)
+            except Exception:
+                self._bump_stat('errors')
+                logger.exception('同步基准日线失败 bench=%s', bench_code)
+                continue
+            if saved > 0:
+                synced_any = True
+                self._bench_synced_dates[bench_code] = today
 
-        try:
-            has_data = StockBenchKline.get_latest_trade_date(bench_code) is not None
-        except Exception:
-            self.stats['errors'] += 1
-            logger.exception('查询基准日线最新交易日失败 bench=%s', bench_code)
-            return False
-        if has_data:
-            self._bench_synced_date = today
-            return False
-
-        try:
-            saved = StockBenchKline.sync_from_snowball(bench_code)
-        except Exception:
-            self.stats['errors'] += 1
-            logger.exception('同步基准日线失败 bench=%s', bench_code)
-            return False
-        if saved > 0:
-            self._bench_synced_date = today
-        return saved > 0
+        return synced_any
 
     def _maybe_sync_turnover(self):
         """
@@ -756,7 +862,7 @@ class StockMonitor:
                 return False
             summary = MarketDailyTurnover.sync_from_source('auto')
         except Exception:
-            self.stats['errors'] += 1
+            self._bump_stat('errors')
             self._turnover_last_ok = False
             logger.exception('市场成交额自动同步失败')
             return False
@@ -781,7 +887,7 @@ class StockMonitor:
             try:
                 self._maybe_sync_turnover()
             except Exception:
-                self.stats['errors'] += 1
+                self._bump_stat('errors')
                 logger.exception('市场成交额自动同步处理失败')
             remaining = self._turnover_next_sync_at - time.monotonic()
             if self._stop_event.wait(max(1.0, min(remaining, 60.0))):
@@ -826,7 +932,7 @@ class StockMonitor:
         try:
             rows = StockAlarm.list_unsent(hours=hours, limit=batch)
         except Exception:
-            self.stats['errors'] += 1
+            self._bump_stat('errors')
             logger.exception('查询待补发告警失败')
             return False
         if not rows:
@@ -850,7 +956,7 @@ class StockMonitor:
                     owner_user_id=row.get('user_id'),
                 )
             except Exception:
-                self.stats['errors'] += 1
+                self._bump_stat('errors')
                 logger.exception('补发告警邮件异常 id=%s', alarm_id)
                 continue
             if status == NOTIFY_SENT:
@@ -896,7 +1002,7 @@ class StockMonitor:
         if price is None and high52w is None and low52w is None:
             return
 
-        bench_code = self._current_bench_code()
+        bench_code = self._current_bench_code(stock.stock_code)
         try:
             closes = StockKline.get_recent_closes(stock.id, limit=30)
             ret_5d = n_day_return(closes, 5)
@@ -932,7 +1038,7 @@ class StockMonitor:
                 hit=(not combo) and is_low_drawdown_hit(flags),
             )
         except Exception:
-            self.stats['errors'] += 1
+            self._bump_stat('errors')
             logger.exception('指标采集/判定失败 stock=%s', stock.stock_code)
 
     def _emit_indicator_alarm(self, stock, subtype, saved, bench_code, trade_date, hit):
@@ -951,7 +1057,7 @@ class StockMonitor:
                 stock.stock_name, subtype, saved['metrics'], saved['thresholds'], bench_code
             )
         except Exception:
-            self.stats['errors'] += 1
+            self._bump_stat('errors')
             logger.exception('构造指标告警文案失败 stock=%s subtype=%s',
                              stock.stock_code, subtype)
             return False
@@ -964,6 +1070,173 @@ class StockMonitor:
         if fired:
             StockIndicator.mark_notified(stock.id, trade_date)
         return fired
+
+    # ------------------------------------------------------------------
+    # 估值+超跌双层选股（010）
+    # ------------------------------------------------------------------
+    def _maybe_auto_backfill(self):
+        """
+        异步补齐新增代码的估值历史：登记待补代码 → 小批量拉取 → 写历史表。
+
+        刻意不放在「新增订单」请求里同步执行：外部行情请求会拖慢接口、触发限流；
+        队列按 stock_code 去重，成功即 done，失败按冷却时间重试。
+        回补只写 stock_valuation_history，策略快照待下一轮 _check_strategy 重算。
+        """
+        if not getattr(self.config, 'VAL_ENABLED', True):
+            return
+        if not getattr(self.config, 'VAL_AUTO_BACKFILL_ENABLED', True):
+            return
+        if not XueqiuToken.TOKEN:
+            return
+
+        min_rows = int(getattr(self.config, 'VAL_MIN_HISTORY_DAYS', 250) or 250)
+        StockValuationBackfill.ensure_pending(min_rows=min_rows)
+
+        limit = max(1, int(getattr(self.config, 'VAL_AUTO_BACKFILL_BATCH', 2) or 2))
+        days = max(1, int(getattr(self.config, 'VAL_AUTO_BACKFILL_DAYS', 750) or 750))
+        retry_hours = max(
+            1, int(getattr(self.config, 'VAL_AUTO_BACKFILL_RETRY_HOURS', 24) or 24))
+
+        for task in StockValuationBackfill.get_pending(limit=limit):
+            code = task.get('stock_code')
+            try:
+                fetched, targets, saved = StockValuationHistory.backfill_code(code, days=days)
+            except Exception as exc:
+                StockValuationBackfill.mark_failed(code, str(exc), retry_hours)
+                logger.warning('自动回补估值历史失败 stock=%s: %s', code, exc)
+                continue
+
+            StockValuationBackfill.mark_done(code)
+            logger.info('自动回补估值历史完成 stock=%s 拉到 %s 行 写入 %s 行（%s 份订单）',
+                        code, fetched, saved, targets)
+
+    def _strategy_defaults(self):
+        """
+        把配置里的全局 `VAL_*` 参数取出来；缺少某项时用 DEFAULT_PARAMS 兜底。
+
+        刻意不用 `self.config.X` 直取：测试与其他调用方可能传入最小配置对象
+        （与 `_indicator_defaults` 同理）。
+        """
+        return {
+            'min_history_days': getattr(self.config, 'VAL_MIN_HISTORY_DAYS',
+                                         DEFAULT_PARAMS['min_history_days']),
+            'cheap_percentile': getattr(self.config, 'VAL_CHEAP_PERCENTILE',
+                                         DEFAULT_PARAMS['cheap_percentile']),
+            'val_min_hits': getattr(self.config, 'VAL_MIN_HITS',
+                                     DEFAULT_PARAMS['val_min_hits']),
+            'drawdown_normal_pct': getattr(self.config, 'VAL_DRAWDOWN_NORMAL_PCT',
+                                           DEFAULT_PARAMS['drawdown_normal_pct']),
+            'drawdown_global_pct': getattr(self.config, 'VAL_DRAWDOWN_GLOBAL_PCT',
+                                           DEFAULT_PARAMS['drawdown_global_pct']),
+            'rebound_confirm_pct': getattr(self.config, 'VAL_REBOUND_CONFIRM_PCT',
+                                           DEFAULT_PARAMS['rebound_confirm_pct']),
+            'rel_weak_window': getattr(self.config, 'VAL_REL_WEAK_WINDOW',
+                                       DEFAULT_PARAMS['rel_weak_window']),
+            'rel_weak_pct': getattr(self.config, 'VAL_REL_WEAK_PCT',
+                                    DEFAULT_PARAMS['rel_weak_pct']),
+            'panic_window': getattr(self.config, 'VAL_PANIC_WINDOW',
+                                     DEFAULT_PARAMS['panic_window']),
+            'panic_vol_lookback': getattr(self.config, 'VAL_PANIC_VOL_LOOKBACK',
+                                          DEFAULT_PARAMS['panic_vol_lookback']),
+            'panic_k': getattr(self.config, 'VAL_PANIC_K',
+                               DEFAULT_PARAMS['panic_k']),
+            'short_min_hits': getattr(self.config, 'VAL_SHORT_MIN_HITS',
+                                      DEFAULT_PARAMS['short_min_hits']),
+        }
+
+    def _check_strategy(self, stock, stock_data):
+        """
+        采集估值历史 → 双层判定 → 幂等落库 → 命中告警（010 选股策略）。
+
+        约定：
+        - 当日 PE/PB 先落 `stock_valuation_history`（估值组「自身历史」的唯一来源，
+          冷启动期不足 1 年的标的估值组整组判 False，属预期行为不报错）；
+        - S2 的基准复用 006 的机制与缓存（`_current_bench_code` / `stock_bench_kline`）；
+        - 全球标的按 `stock_code` 前缀判定（010 §8-1）；
+        - 只有两层同时通过（`combo_hit`）才产生一条告警；未命中时清除冷却，
+          条件消失后再出现仍能重新告警（与价格/指标告警语义一致）；
+        - 单只标的异常不影响整轮循环。
+        """
+        if not getattr(self.config, 'VAL_ENABLED', True):
+            return
+
+        pe = stock_data.get('pe_ttm')
+        pb = stock_data.get('pb')
+        pcf = stock_data.get('pcf')
+        price = stock_data.get('current')
+        if pe is None and pb is None and price is None:
+            return
+
+        trade_date = time.strftime('%Y-%m-%d')
+        try:
+            # 1) 当日估值历史落库（幂等，同一天重复写只更新值）
+            StockValuationHistory.upsert(stock.id, trade_date, pe, pb, pcf)
+
+            # 2) 拉取自身历史与行情序列
+            history_limit = int(getattr(self.config, 'VAL_HISTORY_LIMIT', 320) or 320)
+            pe_history, pb_history, pcf_history = StockValuationHistory.get_recent_values(
+                stock.id, limit=history_limit)
+            # 实时行情源（雪球 quote / 降级快照）都没有 PCF，PCF 序列来自雪球 K 线
+            # 回补（stock_valuation_history.pcf）。用最近一条已入库值作为现值，
+            # 否则 V3 恒 False，估值组「三选二」退化成「PE 与 PB 必须双中」。
+            current_pcf = pcf if pcf is not None else (pcf_history[-1] if pcf_history else None)
+
+            # 个股级策略参数覆盖（010 选股策略）——逐字段覆盖 NULL 继承，与 IND 同设计
+            params = StockStrategyConfig.resolve_for(stock.id, self._strategy_defaults())
+            kline_limit = int(getattr(self.config, 'VAL_KLINE_LIMIT', 80) or 80)
+            closes = StockKline.get_recent_closes(stock.id, limit=kline_limit)
+
+            # 3) 相对基准（按股票市场映射——A股→沪深300、港股→恒生、美股→标普500）
+            bench_code = self._current_bench_code(stock.stock_code)
+            bench_closes = StockBenchKline.get_recent_closes(
+                bench_code, limit=params['rel_weak_window'] + 5)
+            ret_20d = n_day_return(closes, params['rel_weak_window'])
+            bench_ret_20d = n_day_return(bench_closes, params['rel_weak_window'])
+
+            saved = StockStrategy.compute_and_save(
+                stock.id, trade_date, bench_code,
+                {
+                    'current_pe': pe, 'pe_history': pe_history,
+                    'current_pb': pb, 'pb_history': pb_history,
+                    'current_pcf': current_pcf, 'pcf_history': pcf_history,
+                    'price': price,
+                    'high52w': stock_data.get('high52w'),
+                    'low52w': stock_data.get('low52w'),
+                    'ret_20d': ret_20d, 'bench_ret_20d': bench_ret_20d,
+                    'closes': closes,
+                    'is_global': is_global_code(stock.stock_code),
+                },
+                params,
+            )
+            if not saved:
+                return
+
+            hit = saved.get('combo_hit')
+            key = make_alarm_key(stock.id, ALARM_TYPE_STRATEGY,
+                                 subtype=STRATEGY_SUBTYPE_COMBO)
+            if not hit:
+                self._strategy_throttle.clear(key)
+                return
+
+            try:
+                subject, body = build_strategy_alarm(
+                    stock.stock_name, saved, params, bench_code,
+                    stock_code=stock.stock_code)
+            except Exception:
+                self._bump_stat('errors')
+                logger.exception('构造策略告警文案失败 stock=%s', stock.stock_code)
+                return
+
+            fired = self._emit_alarm(
+                stock, key, subject, body,
+                alarm_type=ALARM_TYPE_STRATEGY, alarm_subtype=STRATEGY_SUBTYPE_COMBO,
+                throttle=self._strategy_throttle,
+            )
+            if fired:
+                StockStrategy.mark_notified(stock.id, trade_date)
+        except Exception:
+            self._bump_stat('errors')
+            logger.exception('策略采集/判定失败 stock=%s', stock.stock_code)
 
     def _check_ratio_alarm(self, stock, info, current, alarm_type, metric_name):
         """PE / PB 类告警（三档阈值，判定规则一致）。"""
@@ -1005,7 +1278,7 @@ class StockMonitor:
                 current_pb=stock_data.get('pb'),
             )
         except Exception:
-            self.stats['errors'] += 1
+            self._bump_stat('errors')
             logger.exception('回写 PE/PB 失败 stock=%s', stock.stock_code)
 
         try:
@@ -1016,7 +1289,7 @@ class StockMonitor:
                 )
                 return warehouse
         except Exception:
-            self.stats['errors'] += 1
+            self._bump_stat('errors')
             logger.exception('回写当前价格失败 stock=%s', stock.stock_code)
         return None
 
@@ -1026,7 +1299,7 @@ class StockMonitor:
         if self._stop_event.is_set():
             return
 
-        self.stats['checks'] += 1
+        self._bump_stat('checks')
 
         try:
             # 同一代码被多人持有时会产出多行订单，本轮只真正取一次行情
@@ -1035,7 +1308,7 @@ class StockMonitor:
                 lambda: self.get_stock_data(stock.stock_code),
             )
         except Exception:
-            self.stats['errors'] += 1
+            self._bump_stat('errors')
             logger.exception('获取行情时发生未预期错误 stock=%s', stock.stock_code)
             return
         if not stock_data:
@@ -1054,6 +1327,9 @@ class StockMonitor:
         # 4) 指标采集与判定（006 指标监控）
         self._check_indicators(stock, stock_data)
 
+        # 4.5) 估值历史落库 + 双层选股判定（010 选股策略）
+        self._check_strategy(stock, stock_data)
+
         # 5) 告警判定
         try:
             if warehouse:
@@ -1067,7 +1343,7 @@ class StockMonitor:
                 stock_data.get('pb'), ALARM_TYPE_PB, 'pb',
             )
         except Exception:
-            self.stats['errors'] += 1
+            self._bump_stat('errors')
             logger.exception('告警判定失败 stock=%s', stock.stock_code)
 
     def _sync_kline(self, stock):
@@ -1086,7 +1362,7 @@ class StockMonitor:
             saved_count = StockKline.save_kline_data(stock.id, stock.stock_code, kline_df, stock.stock_name)
             logger.debug('K 线数据已保存 stock=%s(%s) count=%s', stock.stock_name, stock.stock_code, saved_count)
         except Exception:
-            self.stats['errors'] += 1
+            self._bump_stat('errors')
             logger.exception('处理 K 线数据出错 stock=%s', stock.stock_code)
 
     # ------------------------------------------------------------------
@@ -1120,7 +1396,7 @@ class StockMonitor:
             except concurrent.futures.CancelledError:
                 pass
             except Exception:
-                self.stats['errors'] += 1
+                self._bump_stat('errors')
                 logger.exception('监控子任务出现未捕获异常')
 
     @staticmethod
@@ -1156,14 +1432,14 @@ class StockMonitor:
             try:
                 self._maybe_send_daily_summary()
             except Exception:
-                self.stats['errors'] += 1
+                self._bump_stat('errors')
                 logger.exception('每日汇总邮件处理失败')
 
             # 告警邮件失败补发（P1-2）：与雪球无关（SMTP），同样放在退避检查之前
             try:
                 self._maybe_retry_alarm_mails()
             except Exception:
-                self.stats['errors'] += 1
+                self._bump_stat('errors')
                 logger.exception('告警邮件补发处理失败')
 
             # 雪球退避期（Token 失效/限流）：整轮跳过，等退避结束再试
@@ -1173,14 +1449,28 @@ class StockMonitor:
                     break
                 continue
 
-            self.stats['rounds'] += 1
+            self._bump_stat('rounds')
             self.stats['last_round_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
 
-            # 基准指数日线：每交易日同步一次（异常只记日志，不影响主循环）
-            self._maybe_sync_bench()
-
             try:
-                stocks = StockMaster.get_active_stocks(limit=self.config.MONITOR_MAX_STOCKS)
+                limit = max(1, int(self.config.MONITOR_MAX_STOCKS or 1))
+                # 取样排序即轮转：`get_active_stocks` 按 `updated_at ASC`（最久没被采集
+                # 的排前面），已采集的标的 `updated_at` 变新自然沉到队尾。
+                # 不再用内存 offset 翻页——那会让「最该补采的」被跳过，
+                # 且进程重启后 offset 归零，最小 id 永远排在队尾轮不到。
+                stocks = StockMaster.get_active_stocks(limit=limit)
+                if len(stocks) >= limit:
+                    # 本轮正好取满：下一轮自动接着补更旧的那些
+                    logger.warning(
+                        '本轮活跃订单达到上限 %s 条，下轮将优先补采更久未被采集的标的；'
+                        '建议调大 MONITOR_MAX_STOCKS 以免单只标的监控间隔过长',
+                        limit)
+                # 新增代码的估值历史自动回补：异步小批量，失败留队列按冷却重试
+                self._maybe_auto_backfill()
+
+                # 先把本轮涉及的所有市场基准同步好（A/HK/US 各按需），
+                # 再进 _process_stocks——后续指标/策略判定取基准日线时不会缺数据。
+                self._maybe_sync_bench(stock_codes=[s['stock_code'] for s in stocks])
                 # 每轮清空共享缓存：跨轮复用会拿昨天的行情去判今天的告警
                 self._reset_round_cache()
                 if not stocks:
@@ -1191,14 +1481,19 @@ class StockMonitor:
                 logger.debug('本轮待处理订单数=%s', len(stocks))
                 self._process_stocks(stocks)
 
-                # 轮间隔：交易时段默认 0（一轮结束立即下一轮，靠 per-stock 节流控频）；
-                # 非交易时段按 OFF_HOURS_ROUND_INTERVAL 放慢。**不停采**，只是拉得稀。
-                interval = (self.config.MONITOR_ROUND_INTERVAL if is_trading_time()
-                            else self.config.MONITOR_OFF_HOURS_ROUND_INTERVAL)
+                # 轮间隔：只要当前有**任何一只**活跃股票在自己的市场活跃时段，
+                # 就用紧轮间隔（默认 30s）——保证至少一个市场在活跃时监控不松；
+                # 全部市场都非活跃时才放慢（1800s）。
+                # 之前只看 A股 is_trading_time()，美股一整夜都被当作"非交易"松着。
+                if stocks and any(
+                        is_trading_time_for_stock(s['stock_code']) for s in stocks):
+                    interval = self.config.MONITOR_ROUND_INTERVAL
+                else:
+                    interval = self.config.MONITOR_OFF_HOURS_ROUND_INTERVAL
                 if self._sleep(interval):
                     break
             except Exception:
-                self.stats['errors'] += 1
+                self._bump_stat('errors')
                 logger.exception('监控循环发生错误，退避后继续')
                 if self._sleep(self.config.MONITOR_ERROR_SLEEP):
                     break

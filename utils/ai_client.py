@@ -303,6 +303,12 @@ def call_ai(messages, temperature=None, max_tokens=None, timeout=None, model=Non
     temperature = info['temperature'] if temperature is None else temperature
     max_tokens = info['max_tokens'] if max_tokens is None else max_tokens
     timeout = info['timeout'] if timeout is None else timeout
+    # 外部调用必须带超时：0 会让 requests 立即失败、None 会无限阻塞线程。
+    # 配置写错时夹到 1 秒下限而不是静默退化成无超时。
+    try:
+        timeout = max(1.0, float(timeout))
+    except (TypeError, ValueError):
+        timeout = 60.0
 
     url = _endpoint(base, style)
     payload = _build_payload(style, model, messages, temperature, max_tokens)

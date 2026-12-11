@@ -1,0 +1,494 @@
+{% extends "base.html" %}
+
+{% block title %}小熊策略 - 股池监控台{% endblock %}
+{% block crumb %}小熊策略{% endblock %}
+
+{#
+  小熊策略总览（010 估值+超跌双层选股策略）。
+
+  只展示每个标的**最新一条**快照，不触发任何行情请求；缺数据的列渲染为「—」而不是 0%。
+  估值历史不足 1 年的标的显示「历史不足」——冷启动期的预期状态（估值组整组判 False）。
+  V3（市值/经营现金流）暂无数据源未实现，估值组当前为 PE/PB 两条全中（010 §8-3）。
+#}
+{% macro num(v, digits=2) -%}
+    {%- if v is none -%}<span class="muted">—</span>
+    {%- else -%}<span class="num">{{ "%.*f"|format(digits, v|float) }}</span>
+    {%- endif -%}
+{%- endmacro %}
+
+{# 纯文本数值：用于 data-tip 属性 #}
+{% macro val(v, suffix='%') -%}{{ '—' if v is none else '%.2f'|format(v|float) ~ suffix }}{%- endmacro %}
+{# 阈值去掉多余的 0：5.0 → 5、2.5 → 2.5 #}
+{% macro th(v, suffix='%') -%}{{ '%g'|format(v|float) ~ suffix }}{%- endmacro %}
+{# 弹窗回填用（与告警设置页 numval 同口径）：None 在外层判空，本宏不单独处理 #}
+{% macro numval(v) -%}{{ "%.6g"|format(v|float) }}{%- endmacro %}
+{# 安全打印：Decimal/None/str 都能塞，None 返回空串给 input #}
+{% macro num(v) -%}{% if v is none or v == '' %}{% else %}{{ numval(v) }}{% endif %}{%- endmacro %}
+
+{#
+  图例点阵（估值组 / 超跌组同一套三段式结构）：徽标 + 点串 + 表格里的底部摘要行。
+  一颗点 = 一条判定，命中点亮色呼吸，悬停看数值明细；历史不足时点串保留（灰点占位），
+  两列行高一致。点色用语义类（dot-pe/dot-pb/dot-s1/dot-s2/dot-s3），不依赖 nth-child 位置。
+#}
+{% macro group_cell(st, group, stock_code='') -%}
+    {%- if st is none -%}
+        <span class="muted">未采集</span>
+    {%- elif group == 'val' -%}
+        {%- set short = (st.history_days or 0) < global_params.min_history_days -%}
+        {%- set short_pcf = (st.pcf_hist_days or 0) < global_params.min_history_days -%}
+        <div class="combo-line">
+            {%- if short -%}
+            <span class="type-badge">历史不足</span>
+            {%- else -%}
+            <span class="type-badge {{ 'indicator' if st.val_group }}">{{ '过' if st.val_group else '未过' }} {{ st.val_hits }}/{{ global_params.val_min_hits }}</span>
+            {%- endif -%}
+            <span class="ind-dots" role="img" aria-label="估值组命中情况">
+                <span class="ind-dot dot-pe {{ 'on' if st.flag_v1 and not short }}"
+                      data-tip="PE 历史分位 · {{ '暂不判定' if short else ('已满足' if st.flag_v1 else '未满足') }}&#10;{{ '估值历史已积累 ' ~ (st.history_days or 0) ~ ' / ' ~ global_params.min_history_days ~ ' 日（约 1 年），不足 1 年分位无统计意义' if short else '当前 ' ~ val(st.current_pe, '') ~ '，历史 P10 ' ~ val(st.pe_p10, '') ~ '（≤ P' ~ th(global_params.cheap_percentile) ~ ' 即命中）' }}"></span>
+                <span class="ind-dot dot-pb {{ 'on' if st.flag_v2 and not short }}"
+                      data-tip="PB 历史分位 · {{ '暂不判定' if short else ('已满足' if st.flag_v2 else '未满足') }}&#10;{{ '估值历史已积累 ' ~ (st.history_days or 0) ~ ' / ' ~ global_params.min_history_days ~ ' 日（约 1 年），不足 1 年分位无统计意义' if short else '当前 ' ~ val(st.current_pb, '') ~ '，历史 P10 ' ~ val(st.pb_p10, '') ~ '（≤ P' ~ th(global_params.cheap_percentile) ~ ' 即命中）' }}"></span>
+                <span class="ind-dot dot-pcf {{ 'on' if st.flag_v3 and not short_pcf else '' }}"
+                      data-tip="PCF 历史分位 · {{ '暂不判定（无可用 PCF 序列）' if short_pcf else ('已满足' if st.flag_v3 else '未满足') }}&#10;{{ 'PCF 历史积累 ' ~ (st.pcf_hist_days or 0) ~ ' / ' ~ global_params.min_history_days ~ ' 日（' ~ ( '亏损公司 / 现金流为负' if short_pcf else '当前 ' ~ val(st.current_pcf, '') ~ '，历史 P10 ' ~ val(st.pcf_p10, '') ~ '（≤ P' ~ th(global_params.cheap_percentile) ~ ' 即命中）' ) ~ '）' }}"></span>
+            </span>
+        </div>
+    {%- else -%}
+        {%- set mkt = market_label(stock_code) -%}
+        <div class="combo-line">
+            <span class="type-badge {{ 'indicator' if st.oversold_group }}">{{ '过' if st.oversold_group else '未过' }} {{ st.short_hits }}/{{ global_params.short_min_hits }}</span>
+            <span class="ind-dots" role="img" aria-label="超跌组命中情况">
+                <span class="ind-dot dot-s1 {{ 'on' if st.flag_s1 }}"
+                      data-tip="回撤 + 反弹确认 · {{ '已满足' if st.flag_s1 else '未满足' }}&#10;52 周回撤 {{ val(st.drawdown_52w) }}、距低点反弹 {{ val(st.rebound_from_low) }}（{{ mkt }}阈值回撤 ≤ -{{ th(global_params.drawdown_global_pct if st.is_global else global_params.drawdown_normal_pct) }}、反弹 ≥ {{ th(global_params.rebound_confirm_pct) }}）"></span>
+                <span class="ind-dot dot-s2 {{ 'on' if st.flag_s2 }}"
+                      data-tip="20 日跑输 · {{ '已满足' if st.flag_s2 else '未满足' }}&#10;个股 {{ val(st.ret_20d) }} / 基准 {{ val(st.bench_ret_20d) }}，差值 {{ val(st.rs_20d) }}（阈值 ≤ -{{ th(global_params.rel_weak_pct) }}）"></span>
+                <span class="ind-dot dot-s3 {{ 'on' if st.flag_s3 }}"
+                      data-tip="5 日恐慌 · {{ '已满足' if st.flag_s3 else '未满足' }}&#10;近 5 日累计 {{ val(st.ret_5d) }}、基准 σ {{ val(st.sigma_5d, '') }}（阈值 ≤ -{{ th(global_params.panic_k, 'σ') }}）"></span>
+            </span>
+        </div>
+    {%- endif -%}
+{%- endmacro %}
+
+{#
+  结论列「双组命中进度」：复用指标监控 52 周区间的 range52-* 轨道样式。
+  每组一条：渐变轨道（左红右绿）+ 圆点（当前命中位置，组达标变绿）+ 刻度线（达标所需位置），
+  下方左右数值同 range52-legend。悬停（原生 title）看组明细。
+  总条数：估值组 V1/V2/V3 三条，3 选 val_min_hits 条；超跌组恒 3 条。
+#}
+{% macro verdict_cell(st, combo, stock_code='') -%}
+    {%- set val_total = 3 -%}
+    {%- set short_total = 3 -%}
+    {%- if st is none -%}
+        <span class="type-badge">未采集</span>
+    {%- else -%}
+        {%- set mkt = market_label(stock_code) -%}
+        <span class="type-badge {{ 'indicator' if combo }}">{{ '两层满足' if combo else '未满足' }}</span>
+        <div class="ind-range" title="估值组：命中 {{ st.val_hits or 0 }}/{{ val_total }} 条，需 {{ global_params.val_min_hits }} 条达标&#10;历史 {{ st.history_days or 0 }} 个交易日（不足 {{ global_params.min_history_days }} 日暂不判定）">
+            <div class="range52-track">
+                <span class="range52-dot {{ 'pass' if st.val_group }}" style="left: {{ ((st.val_hits or 0) / val_total * 100) }}%"></span>
+                <span class="range52-mark" style="left: {{ (global_params.val_min_hits / val_total * 100) }}%"></span>
+            </div>
+            <div class="range52-legend num">
+                <span>估值 · 命中 {{ st.val_hits or 0 }}/{{ val_total }}</span>
+                <span>需 {{ global_params.val_min_hits }}</span>
+            </div>
+        </div>
+        <div class="ind-range" title="超跌组：命中 {{ st.short_hits or 0 }}/{{ short_total }} 条，需 {{ global_params.short_min_hits }} 条达标&#10;回撤阈值 ≥ {{ global_params.drawdown_global_pct if st.is_global else global_params.drawdown_normal_pct }}%（{{ mkt }}）">
+            <div class="range52-track">
+                <span class="range52-dot {{ 'pass' if st.oversold_group }}" style="left: {{ ((st.short_hits or 0) / short_total * 100) }}%"></span>
+                <span class="range52-mark" style="left: {{ (global_params.short_min_hits / short_total * 100) }}%"></span>
+            </div>
+            <div class="range52-legend num">
+                <span>超跌 · 命中 {{ st.short_hits or 0 }}/{{ short_total }}</span>
+                <span>需 {{ global_params.short_min_hits }}</span>
+            </div>
+        </div>
+    {%- endif -%}
+{%- endmacro %}
+
+{% block content %}
+<div class="page-head">
+    <div>
+        <h1 class="page-title">小熊策略</h1>
+        <p class="page-desc">长期估值组（{{ global_params.val_min_hits }}/3 条） AND 短期超跌组（{{ global_params.short_min_hits }}/3 条）同时通过即命中 · 基准 {{ bench_code }} · 冷却 {{ cooldown_hours }} 小时</p>
+    </div>
+</div>
+
+{% if not val_enabled %}
+<div class="hint-inline warn" style="margin:0 0 16px">
+    <svg width="15" height="15"><use href="#i-info"/></svg>
+    <div>小熊策略已被全局开关关闭（<code>VAL_ENABLED=0</code>），监控不再采集与判定，下表为历史快照。</div>
+</div>
+{% endif %}
+
+<div class="kpi-grid">
+    <div class="kpi">
+        <div class="kpi-label"><svg width="13" height="13"><use href="#i-list"/></svg> 监控标的</div>
+        <div class="kpi-value num">{{ summary.total }}</div>
+        <div class="kpi-foot">全量标的，本页已采集 {{ summary.collected }} 只</div>
+    </div>
+    <div class="kpi">
+        <div class="kpi-label"><svg width="13" height="13"><use href="#i-scale"/></svg> 策略命中</div>
+        <div class="kpi-value num {{ 'up' if summary.combo_hits else 'down' }}">{{ summary.combo_hits }}</div>
+        <div class="kpi-foot">本页两层同时通过 {{ summary.combo_hits }} 只</div>
+    </div>
+    <div class="kpi">
+        <div class="kpi-label"><svg width="13" height="13"><use href="#i-history"/></svg> 历史不足</div>
+        <div class="kpi-value num">{{ summary.history_short }}</div>
+        <div class="kpi-foot">估值历史 &lt; {{ global_params.min_history_days }} 日，估值组暂不判定</div>
+    </div>
+    <div class="kpi">
+        <div class="kpi-label"><svg width="13" height="13"><use href="#i-chart"/></svg> 最新快照</div>
+        <div class="kpi-value num" style="font-size:20px">{{ summary.latest_date or '—' }}</div>
+        <div class="kpi-foot">每轮行情更新后落库</div>
+    </div>
+</div>
+
+<div class="card card-fill">
+    <div class="toolbar" style="border-bottom:1px solid var(--border-soft);margin-bottom:0">
+        <form method="GET" class="search has-btn" style="flex:0 1 320px">
+            <svg width="15" height="15"><use href="#i-search"/></svg>
+            <input type="text" name="search" value="{{ search_query }}" placeholder="搜索名称或代码…">
+            <button type="submit" class="search-btn">搜索</button>
+        </form>
+        {# 状态筛选 chip（与订单列表/指标监控同款，前端声明式过滤，不发请求） #}
+        <div class="chips" data-chip-filter="status,alarm"
+             data-chip-rows=".table-indicator tbody tr[data-status]"
+             data-chip-count="#strategy-result-count"
+             data-total="{{ total_count }}">
+            <button type="button" class="chip on" data-filter="all">全部</button>
+            <button type="button" class="chip" data-filter="active">监控中</button>
+            <button type="button" class="chip" data-filter="inactive">已暂停</button>
+            <button type="button" class="chip" data-filter="alarm">触发告警</button>
+        </div>
+        <span class="result-count" id="strategy-result-count">共 {{ total_count }} 只标的</span>
+        <span class="spacer"></span>
+        <select class="select" data-perpage>
+            <option value="{{ url_for('stock.strategy_list', page=page, per_page=5, search=search_query) }}" {% if per_page == 5 %}selected{% endif %}>每页 5 条</option>
+            <option value="{{ url_for('stock.strategy_list', page=page, per_page=10, search=search_query) }}" {% if per_page == 10 %}selected{% endif %}>每页 10 条</option>
+            <option value="{{ url_for('stock.strategy_list', page=page, per_page=20, search=search_query) }}" {% if per_page == 20 %}selected{% endif %}>每页 20 条</option>
+            <option value="{{ url_for('stock.strategy_list', page=page, per_page=50, search=search_query) }}" {% if per_page == 50 %}selected{% endif %}>每页 50 条</option>
+        </select>
+    </div>
+
+    {% if not rows and search_query %}
+    <div class="empty-row" style="padding:48px 20px">没有匹配「{{ search_query }}」的标的，换个关键字试试</div>
+    {% elif not rows %}
+    <div class="empty-row" style="padding:48px 20px">暂无监控标的，请先添加订单</div>
+    {% else %}
+    <div class="table-wrap">
+        {# 七列全定宽（合计 1250 = .table-indicator 的 min-width）：
+           宽度不够就横向滚动（.table-wrap overflow-x:auto），绝不反向压列宽 #}
+        <table class="table-indicator">
+            <colgroup>
+                <col style="width:300px">
+                <col style="width:110px">
+                <col style="width:210px">
+                <col style="width:210px">
+                <col style="width:220px">
+                <col style="width:110px">
+                <col style="width:110px">
+            </colgroup>
+            <thead>
+                <tr>
+                    <th>标的</th>
+                    <th class="right">现价</th>
+                    <th>估值组</th>
+                    <th>超跌组</th>
+                    <th>策略结论</th>
+                    <th>更新于</th>
+                    <th>操作</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for row in rows %}
+            {% set stock = row.stock %}
+            {% set st = row.strategy %}
+                <tr data-status="{{ stock.status or 'active' }}" data-alarm="{{ 'alarm' if row.combo else 'none' }}">
+                    <td class="{{ 'has-owner-marker' if stock.show_owner_marker else '' }}">
+                        {% if stock.show_owner_marker %}
+                        <span class="owner-marker" role="img" aria-label="其他普通用户的订单" title="其他普通用户的订单"></span>
+                        {% endif %}
+                        <div class="cell-with-action">
+                            <div class="cell-primary">
+                                <span class="cell-avatar">{{ (stock.stock_name or '?')[:1] }}</span>
+                                <span>
+                                    <div class="cell-name">{{ stock.stock_name }}</div>
+                                    <div class="cell-code num">{{ stock.stock_code }}</div>
+                                </span>
+                            </div>
+                            <a class="btn btn-ghost btn-sm row-ai blue"
+                               href="{{ url_for('ai.page', stock_id=stock.id) }}"
+                               title="跳转到 {{ stock.stock_name }} 的 AI 分析">
+                                <svg width="13" height="13"><use href="#i-sparkles"/></svg> AI 分析
+                            </a>
+                        </div>
+                    </td>
+                    <td class="right">{{ num(st.price) if st else num(None) }}</td>
+                    <td>
+                        {{ group_cell(st, 'val', row.stock.stock_code) }}
+                        {% if st %}
+                        <div class="muted" style="margin-top:4px">
+                            {%- if (st.history_days or 0) < global_params.min_history_days -%}
+                            已积累 {{ st.history_days or 0 }} / {{ global_params.min_history_days }} 日
+                            {%- else -%}
+                            历史 {{ st.history_days }} 日
+                            {%- endif -%}
+                        </div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {{ group_cell(st, 'short', row.stock.stock_code) }}
+                        {% if st %}
+                        <div class="muted" style="margin-top:4px">
+                            回撤 {{ val(st.drawdown_52w) }} · 反弹 {{ val(st.rebound_from_low) }}
+                        </div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {{ verdict_cell(st, row.combo, row.stock.stock_code) }}
+                    </td>
+                    <td class="num">{{ row.trade_date_text or '—' }}</td>
+                    <td>
+                        {% set sp = strategy_map.get(stock.id) %}
+                        <button type="button" class="btn btn-ghost btn-sm" data-strat-edit
+                                data-stock-id="{{ stock.id }}"
+                                data-stock-name="{{ stock.stock_name }}"
+                                data-cheap-percentile="{{ num(sp.cheap_percentile) if sp and sp.cheap_percentile is not none else '' }}"
+                                data-drawdown-normal-pct="{{ num(sp.drawdown_normal_pct) if sp and sp.drawdown_normal_pct is not none else '' }}"
+                                data-drawdown-global-pct="{{ num(sp.drawdown_global_pct) if sp and sp.drawdown_global_pct is not none else '' }}"
+                                data-rebound-confirm-pct="{{ num(sp.rebound_confirm_pct) if sp and sp.rebound_confirm_pct is not none else '' }}"
+                                data-rel-weak-pct="{{ num(sp.rel_weak_pct) if sp and sp.rel_weak_pct is not none else '' }}"
+                                data-panic-k="{{ num(sp.panic_k) if sp and sp.panic_k is not none else '' }}"
+                                data-panic-window="{{ num(sp.panic_window) if sp and sp.panic_window is not none else '' }}"
+                                data-panic-vol-lookback="{{ num(sp.panic_vol_lookback) if sp and sp.panic_vol_lookback is not none else '' }}"
+                                title="调整 {{ stock.stock_name }} 的小熊策略参数，留空继承全局">策略参数</button>
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    {# 分页（与订单/指标列表同款）：只有多于一页才出现 #}
+    {% if total_pages > 1 %}
+    <div class="pager">
+        <div class="pager-info">
+            显示第 {{ (page-1)*per_page+1 }} 到 {{ [(page*per_page), total_count]|sort|first }} 条，共 {{ total_count }} 条 / {{ total_pages }} 页
+        </div>
+        <div class="pager-nav">
+            <a class="pg {{ 'off' if page == 1 }}" href="{{ url_for('stock.strategy_list', page=1, per_page=per_page, search=search_query) }}" title="首页">&laquo;</a>
+            <a class="pg {{ 'off' if page == 1 }}" href="{{ url_for('stock.strategy_list', page=page-1, per_page=per_page, search=search_query) }}" title="上一页">&lsaquo;</a>
+            {% set start_page = page-2 if page-2 > 1 else 1 %}
+            {% set end_page = page+2 if page+2 < total_pages else total_pages %}
+            {% for p in range(start_page, end_page+1) %}
+            <a class="pg {{ 'on' if p == page }}" href="{{ url_for('stock.strategy_list', page=p, per_page=per_page, search=search_query) }}">{{ p }}</a>
+            {% endfor %}
+            <a class="pg {{ 'off' if page == total_pages }}" href="{{ url_for('stock.strategy_list', page=page+1, per_page=per_page, search=search_query) }}" title="下一页">&rsaquo;</a>
+            <a class="pg {{ 'off' if page == total_pages }}" href="{{ url_for('stock.strategy_list', page=total_pages, per_page=per_page, search=search_query) }}" title="尾页">&raquo;</a>
+        </div>
+    </div>
+    {% endif %}
+</div>
+
+<div class="card" style="padding:18px 20px">
+    <div class="section-title">判定规则</div>
+    <div class="rule-grid">
+        <div class="rule">
+            <div class="rule-top"><span class="rule-name">PE 历史分位</span><span class="rule-type">估值组</span></div>
+            <div class="rule-body">PE ≤ 自身历史 P{{ global_params.cheap_percentile }} 分位</div>
+        </div>
+        <div class="rule">
+            <div class="rule-top"><span class="rule-name">PB 历史分位</span><span class="rule-type">估值组</span></div>
+            <div class="rule-body">PB ≤ 自身历史 P{{ global_params.cheap_percentile }} 分位<br>
+                <span class="muted">前置：估值历史 ≥ {{ global_params.min_history_days }} 个交易日（约 1 年）</span></div>
+        </div>
+        <div class="rule">
+            <div class="rule-top"><span class="rule-name">PCF 历史分位</span><span class="rule-type">估值组</span></div>
+            <div class="rule-body">PCF ≤ 自身历史 P{{ global_params.cheap_percentile }} 分位<br>
+                <span class="muted">PCF ≤ 0（亏损 / 现金流为负）或历史不足时 V3 判 False，不拖垮整组</span></div>
+        </div>
+        <div class="rule">
+            <div class="rule-top"><span class="rule-name">回撤 + 反弹确认</span><span class="rule-type">超跌组</span></div>
+            <div class="rule-body">52 周回撤 ≥ {{ global_params.drawdown_normal_pct }}%（港股 / 美股 {{ global_params.drawdown_global_pct }}%）<br>
+                <span class="muted">且已从 52 周低点反弹 ≥ {{ global_params.rebound_confirm_pct }}%（防接飞刀）</span></div>
+        </div>
+        <div class="rule">
+            <div class="rule-top"><span class="rule-name">20 日跑输</span><span class="rule-type">超跌组</span></div>
+            <div class="rule-body">跑输基准 {{ global_params.rel_weak_pct }} 个百分点</div>
+        </div>
+        <div class="rule">
+            <div class="rule-top"><span class="rule-name">5 日恐慌</span><span class="rule-type">超跌组</span></div>
+            <div class="rule-body">近 {{ global_params.panic_window }} 日累计跌幅 ≤ -{{ global_params.panic_k }}σ<br>
+                <span class="muted">σ 为过去 {{ global_params.panic_vol_lookback }} 个 5 日滚动收益的标准差</span></div>
+        </div>
+    </div>
+    <div class="hint-inline" style="margin:14px 0 0">
+        <svg width="15" height="15"><use href="#i-info"/></svg>
+        <div>
+            <b>估值组 {{ global_params.val_min_hits }}/3 与超跌组 {{ global_params.short_min_hits }}/3 各自达标，且两层同时通过（AND）才产生一次告警</b>，
+            命中后写一条「小熊策略」告警并邮件通知，{{ cooldown_hours }} 小时内不重复。<br>
+            V3（PCF 历史分位）已接入——三条估值指标中至少 val_min_hits=2 条命中即估值组通过；
+            <b>估值历史从零开始每日累积，不足 1 年的标的显示「历史不足」，估值组暂不判定</b>——冷启动期属预期状态（宁可不报，不可误报）。
+            5 日恐慌的 σ 基准不含当前窗口，避免极端值自我稀释阈值。
+        </div>
+    </div>
+</div>
+
+{# =============== 单标的选股策略参数弹窗（仅 strat-modal，样式复用 edit_modal macro） =============== #}
+
+{% macro edit_modal(_id, _title, _alarm_type, _stock_scope) %}
+<div class="ind-modal-mask" id="{{ _id }}" hidden>
+    <div class="ind-modal" role="dialog" aria-modal="true" aria-labelledby="{{ _id }}_title">
+        <div class="ind-modal-head">
+            <div class="section-title" id="{{ _id }}_title" style="margin:0">{{ _title }}</div>
+            <button type="button" class="btn btn-ghost btn-sm" data-close title="关闭">&times;</button>
+        </div>
+        <form method="POST" action="{{ url_for('stock.alarm_settings') }}" data-edit-form>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="stock_id" value="">
+            <input type="hidden" name="alarm_type" value="{{ _alarm_type }}">
+            {{ caller() }}
+            <div class="ind-modal-msg" data-edit-msg hidden></div>
+            <div class="panel-actions" style="justify-content:flex-end;padding:16px 0 0;border-top:none">
+                <button type="button" class="btn" data-close>取消</button>
+                <button type="submit" class="btn btn-primary" data-edit-save>保存</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endmacro %}
+
+{# 选股策略个股参数覆盖弹窗（010 估值+超跌双层选股） #}
+{% call edit_modal('strat-modal', '小熊策略参数调整', 'strategy', 'strat') %}
+<div class="hint-inline" style="margin:0 0 14px">
+    <svg width="15" height="15"><use href="#i-info"/></svg>
+    <div>以下为 <b data-strat-stock-name></b> 的专属小熊策略参数，<b>留空即继承全局 VAL_* 默认值</b>。
+        保存后下一轮监控周期生效，整轮判定按新参数重算。整数型门槛（估值历史 ≥ N 日、命中条数 ≥ N）不在个股覆盖范围——全局统一。</div>
+</div>
+<div class="section-title">估值组</div>
+<div class="grid-2">
+    <div class="field">
+        <label title="★ 个股级别：只对这只股票生效，其他标的不受影响。个股当前 PE / PB / PCF 三条估值指标同时低于自身历史最便宜的 N% 分位，N 就是这里。值越小越严格——10 表示便宜到历史最低 10% 才算便宜，5 表示最低 5% 才算便宜。三条共用同一个分位阈值。留空即继承全局默认 {{ global_strategy_params.cheap_percentile }}%。">便宜分位（%）</label>
+        <input class="input" type="number" step="0.1" min="0.1" max="99" name="cheap_percentile"
+               placeholder="全局 {{ global_strategy_params.cheap_percentile }}">
+    </div>
+</div>
+<div class="section-title">超跌组</div>
+<div class="grid-2">
+    <div class="field">
+        <label title="★ 个股级别：只对这只股票生效。A股从 52 周高点跌到当前价的最大跌幅至少要到这个百分比，才进'可能超跌'候选。默认 30% 就是从最高点跌掉三分之一才开始看。和'低点反弹确认'是一对——跌够 + 止跌反弹才算 S1 命中。留空继承全局 {{ global_strategy_params.drawdown_normal_pct }}%。">A股回撤阈值（%）</label>
+        <input class="input" type="number" step="0.1" min="0.1" max="100" name="drawdown_normal_pct"
+               placeholder="全局 {{ global_strategy_params.drawdown_normal_pct }}">
+    </div>
+    <div class="field">
+        <label title="★ 个股级别：只对这只股票生效。港股/美股的回撤阈值。全球标的整体抗跌，不用跌 30% 就会进入超跌区，默认 25%。判定时根据股票代码前缀（SH/SZ→A股、HK→港股、US→美股）自动选这个还是上面的 A 股阈值。留空继承全局 {{ global_strategy_params.drawdown_global_pct }}%。">全球标的回撤阈值（%）</label>
+        <input class="input" type="number" step="0.1" min="0.1" max="100" name="drawdown_global_pct"
+               placeholder="全局 {{ global_strategy_params.drawdown_global_pct }}">
+    </div>
+    <div class="field">
+        <label title="★ 个股级别：只对这只股票生效。从 52 周低点往上反弹了至少多少百分比，才算'跌不动了企稳了'。和回撤阈值配对使用：先跌够 N%，再从低点反弹 M%，两条同时满足 S1 才命中。目的是防接飞刀——不能只看跌得狠就买，还要确认跌势止住。留空继承全局 {{ global_strategy_params.rebound_confirm_pct }}%。">低点反弹确认（%）</label>
+        <input class="input" type="number" step="0.1" min="0.1" max="100" name="rebound_confirm_pct"
+               placeholder="全局 {{ global_strategy_params.rebound_confirm_pct }}">
+    </div>
+    <div class="field">
+        <label title="★ 个股级别：只对这只股票生效。个股近 20 天的涨幅比基准（A股→沪深300、港股→恒生、美股→标普500）至少少了多少百分点。是'相对弱势'的度量——别人涨你不涨，别人跌你跌更多，这种股票往往有看不见的问题。默认 15 个百分点。留空继承全局 {{ global_strategy_params.rel_weak_pct }}。">20日跑输基准（百分点）</label>
+        <input class="input" type="number" step="0.1" min="0.1" max="100" name="rel_weak_pct"
+               placeholder="全局 {{ global_strategy_params.rel_weak_pct }}">
+    </div>
+    <div class="field">
+        <label title="★ 个股级别：只对这只股票生效。近 N 个交易日（见下方'恐慌观察窗口'）累计跌幅要达到多少倍标准差，才算'恐慌砸盘'。σ 是个股日常波动的基准，用'波动基准窗口'（默认 60 个交易日）算出来。默认 2 就是跌幅超过日常波动的 2 倍，约等于 95% 置信区间外的极端行情。值越小越敏感。留空继承全局 {{ global_strategy_params.panic_k }}。">恐慌波动倍数（k·σ）</label>
+        <input class="input" type="number" step="0.1" min="0.1" max="20" name="panic_k"
+               placeholder="全局 {{ global_strategy_params.panic_k }}">
+    </div>
+    <div class="field">
+        <label title="★ 个股级别：只对这只股票生效。算恐慌跌幅时看近几天的累计跌幅。默认 5 个交易日——一周内砸出 -5% 且超过 k·σ 就算恐慌。改 3 就是三天砸盘也算，改 10 就是两周内的累积跌幅。窗口越大越不灵敏。留空继承全局 {{ global_strategy_params.panic_window }}。">恐慌观察窗口（交易日）</label>
+        <input class="input" type="number" step="1" min="1" max="30" name="panic_window"
+               placeholder="全局 {{ global_strategy_params.panic_window }}">
+    </div>
+    <div class="field">
+        <label title="★ 个股级别：只对这只股票生效。算日常波动基准（σ）时用多长的历史窗口。默认 60 个交易日≈一个季度。窗口越长越稳定但响应慢，越短越灵敏但容易被临时高波动扭曲。日常波动基准是判定'恐慌砸盘'的参照物——跌 k·σ 才算恐慌。留空继承全局 {{ global_strategy_params.panic_vol_lookback }}。">波动基准窗口（交易日）</label>
+        <input class="input" type="number" step="1" min="5" max="250" name="panic_vol_lookback"
+               placeholder="全局 {{ global_strategy_params.panic_vol_lookback }}">
+    </div>
+</div>
+{% endcall %}
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+/* 选股策略页 · 单标的选股策略参数弹窗（与指标监控页的阈值弹窗复用样式，表单字段/后端分支完全不同） */
+(function() {
+
+  // --- 通用工具 ---
+  function camel(s) { return s.replace(/_([a-z])/g, (_, c) => c.toUpperCase()); }
+
+  function bindModal(maskId, openSelector, fieldNames, nameAttr) {
+    const mask = document.getElementById(maskId);
+    if (!mask) return;
+    const form = mask.querySelector('[data-edit-form]');
+    const msg  = mask.querySelector('[data-edit-msg]');
+    const save = mask.querySelector('[data-edit-save]');
+    let curBtn = null;
+
+    function showMsg(text, isError) {
+      msg.hidden = false;
+      msg.textContent = text;
+      msg.classList.toggle('error', !!isError);
+    }
+    function close() { mask.hidden = true; curBtn = null; }
+    function open(btn) {
+      curBtn = btn;
+      form.reset();
+      form.elements.stock_id.value = btn.dataset.stockId;
+      // 弹窗内标的名称显示
+      var nameEl = mask.querySelector('[data-strat-stock-name]');
+      if (nameEl) nameEl.textContent = btn.dataset.stockName || '';
+      fieldNames.forEach(name => {
+        form.elements[name].value = btn.dataset[camel(name)] || '';
+      });
+      msg.hidden = true;
+      mask.hidden = false;
+      var focusFirst = form.querySelector('input, textarea');
+      if (focusFirst) focusFirst.focus();
+    }
+
+    document.querySelectorAll(openSelector).forEach(b => b.addEventListener('click', () => open(b)));
+    mask.querySelectorAll('[data-close]').forEach(e => e.addEventListener('click', close));
+    mask.addEventListener('click', e => { if (e.target === mask) close(); });
+
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      save.disabled = true; save.textContent = '保存中…';
+      try {
+        const response = await fetch(form.action, {
+          method: 'POST', body: new FormData(form),
+          headers: Object.assign({ 'X-Requested-With': 'fetch' }, csrfHeader())
+        });
+        const result = await response.json().catch(() => null);
+        if (response.ok && result && result.ok) {
+          if (curBtn) {
+            fieldNames.forEach(n => { curBtn.dataset[camel(n)] = form.elements[n].value; });
+          }
+          close();
+          alert(result.message || '保存成功！');
+        } else {
+          showMsg((result && result.message) || '保存失败，请稍后重试。', true);
+        }
+      } catch (err) {
+        showMsg('网络异常，保存失败，请稍后重试。', true);
+      } finally {
+        save.disabled = false; save.textContent = '保存';
+      }
+    });
+  }
+
+  // --- 策略参数弹窗绑定 ---
+  bindModal('strat-modal', '[data-strat-edit]',
+    ['cheap_percentile', 'drawdown_normal_pct', 'drawdown_global_pct',
+     'rebound_confirm_pct', 'rel_weak_pct', 'panic_k',
+     'panic_window', 'panic_vol_lookback']);
+
+})();
+</script>
+{% endblock %}

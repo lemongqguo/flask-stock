@@ -17,7 +17,7 @@
 <div class="page-head">
     <div>
         <h1 class="page-title">账户设置</h1>
-        <p class="page-desc">个人资料、默认基准指数与告警通知，保存后立即生效</p>
+        <p class="page-desc">个人资料与告警通知，保存后立即生效</p>
     </div>
 </div>
 
@@ -87,8 +87,8 @@
                             </option>
                             {% endfor %}
                         </select>
-                        <div class="help">用于指标监控的相对强弱计算；当前基准「{{ bench_name }}」{%
-                            if bench_latest %}已采集至 {{ bench_latest }}{% else %}尚无日线数据（监控线程会在交易时段自动采集）{% endif %}</div>
+                        <div class="help">仅影响页面展示文字；监控按股票所属市场自动选用基准（A 股→沪深300、港股→恒生、美股→标普500），与这里的选择无关。当前展示「{{ bench_name }}」{%
+                            if bench_latest %}，日线已采集至 {{ bench_latest }}{% else %}，日线由监控线程在交易时段自动采集{% endif %}</div>
                     </div>
                 </div>
 
@@ -97,6 +97,7 @@
                     {{ notify_toggle('notify_price', '价格告警', '卖出价与三档建仓价') }}
                     {{ notify_toggle('notify_valuation', 'PE / PB 告警', '估值档位告警') }}
                     {{ notify_toggle('notify_indicator', '指标告警', '52 周与相对强弱类指标') }}
+                    {{ notify_toggle('notify_strategy', '小熊策略', '估值+超跌双层策略命中') }}
                     {{ notify_toggle('notify_daily', '每日汇总邮件', '每天一封近 24 小时告警汇总') }}
                 </div>
                 <div class="help" style="margin-top:10px">关闭某类告警只是**不发邮件**，告警仍会照常记录到「告警历史」。</div>

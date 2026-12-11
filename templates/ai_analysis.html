@@ -133,10 +133,12 @@
                         title="{{ ready_reason or '用当前参数生成一次分析' }}">
                     <svg width="15" height="15"><use href="#i-sparkles"/></svg> 生成分析
                 </button>
+                {% if is_admin %}
                 <button type="submit" form="ai-params" formaction="{{ url_for('ai.save_config') }}"
                         class="btn btn-ghost">
                     <svg width="15" height="15"><use href="#i-check"/></svg> 保存参数
                 </button>
+                {% endif %}
                 <button type="button" class="btn btn-ghost" data-ai-focus title="回到顶部搜索框换一只">
                     <svg width="15" height="15"><use href="#i-search"/></svg> 换个标的
                 </button>
@@ -427,6 +429,7 @@
             <div class="ask-key" data-ask-key-panel hidden>
                 <span class="ask-key-now">当前密钥 {{ ai_info.key_masked }}
                     {%- if ai_info.key_source == 'runtime' %} · 本次运行录入（重启失效）{% endif %}</span>
+                {% if is_admin %}
                 <input class="input" type="password" name="api_key" autocomplete="off"
                        placeholder="粘贴 API Key：只存本次运行内存，不落库、不回显">
                 <button type="submit" formaction="{{ url_for('ai.test') }}"
@@ -437,6 +440,9 @@
                         class="btn btn-ghost btn-sm" title="清除本次运行录入的密钥，改用环境变量">
                     用回环境变量
                 </button>
+                {% else %}
+                <span class="muted" style="font-size:11.5px">运行时密钥为全站共享配置，仅管理员可录入 / 测试。</span>
+                {% endif %}
             </div>
 
             <div class="ask-hint">
@@ -541,9 +547,13 @@
             {# 连通测试按钮已从参数卡移除：它和密钥录入合并进底部 Composer 的
                「测试连通性」pill，两处都放会让人不知道该点哪个 #}
             <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;align-items:center">
+                {% if is_admin %}
                 <button type="submit" formaction="{{ url_for('ai.save_config') }}" class="btn btn-ghost btn-sm">
                     <svg width="13" height="13"><use href="#i-check"/></svg> 保存参数
                 </button>
+                {% else %}
+                <span class="muted" style="font-size:11.5px">全局参数仅管理员可修改</span>
+                {% endif %}
                 <span class="muted" style="font-size:11.5px">密钥 {{ ai_info.key_masked }} · 测试在底部对话框</span>
             </div>
         </form>

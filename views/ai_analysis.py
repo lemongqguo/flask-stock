@@ -15,7 +15,7 @@ AI 个股分析视图（007 AI 个股分析）。
 import datetime
 import logging
 
-from flask import Blueprint, flash, jsonify, redirect, render_template, request, url_for
+from flask import Blueprint, abort, flash, jsonify, redirect, render_template, request, url_for
 
 from models.stock_ai import (
     DATA_SCOPES,
@@ -43,7 +43,7 @@ from utils.ai_prompt import (
     parse_report,
     warn_days,
 )
-from utils.access import can_manage, owner_scope
+from utils.access import can_manage, is_admin, owner_scope
 from utils.decorators import login_required
 
 logger = logging.getLogger(__name__)
@@ -410,7 +410,8 @@ def page():
         reports=reports,
         thread=thread,
         data_warn_days=warn_days(),
-        recent=[] if stock_id else StockAiReport.list_recent(limit=RECENT_LIMIT),
+        recent=[] if stock_id else StockAiReport.list_recent(
+            limit=RECENT_LIMIT, owner_user_id=owner_scope()),
         latest=latest,
         snapshot=snapshot,
         price=price,
@@ -715,7 +716,13 @@ def _parse_config_form():
 @ai_bp.route('/config', methods=['POST'])
 @login_required
 def save_config():
-    """保存非凭据参数。密钥不在此处、也不在数据库里。"""
+    """保存非凭据参数。密钥不在此处、也不在数据库里。
+
+    `stock_ai_config` 是**全局单行**配置（总开关、月度限额、模型、维度等），
+    影响所有用户，故只允许管理员修改。
+    """
+    if not is_admin():
+        abort(403)
     payload, errors = _parse_config_form()
     if errors:
         flash('参数未保存：' + '；'.join(errors), 'error')
@@ -736,7 +743,12 @@ def test():
     - `api_key`：本次录入的密钥，写入**进程内存**后立即用于测试（不落库、不回显、不写日志）；
     - `model`：测试哪个模型（Composer 下拉选的那个），必须在候选清单内；
     - `clear_key`：清掉运行时密钥，恢复使用环境变量 `AI_API_KEY`。
+
+    运行时密钥是**进程级全局**状态，会改变所有用户的 AI 调用去向，
+    因此录入 / 清除 / 连通测试一律只允许管理员操作。
     """
+    if not is_admin():
+        abort(403)
     page_url = _page_url(request.form.get('stock_id', type=int))
 
     if request.form.get('clear_key'):

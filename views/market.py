@@ -13,6 +13,7 @@
 入库与统计在 `models/market_turnover.py`。
 """
 import logging
+import threading
 import time
 
 from flask import Blueprint, jsonify, render_template
@@ -26,7 +27,10 @@ logger = logging.getLogger(__name__)
 market_bp = Blueprint('market', __name__)
 
 # 同步冷却起点（进程内存，与告警冷却同类；项目强制单进程部署，见 ADR-006）
+# 单进程 ≠ 单线程：Flask 默认 threaded，并发请求会同时通过"读-判-写"，
+# 必须把检查与置位放在同一把锁内，否则两个请求各自跑一整轮外部同步。
 _last_sync_at = 0.0
+_sync_lock = threading.Lock()
 
 
 @market_bp.route('/')
@@ -56,11 +60,11 @@ def api_sync():
     """
     global _last_sync_at
     now = time.monotonic()
-    wait = Config.TURNOVER_SYNC_COOLDOWN - (now - _last_sync_at)
-    if _last_sync_at and wait > 0:
-        return jsonify({'ok': False, 'error': '同步过于频繁，请 %d 秒后再试' % (int(wait) + 1)}), 429
-
-    _last_sync_at = now
+    with _sync_lock:
+        wait = Config.TURNOVER_SYNC_COOLDOWN - (now - _last_sync_at)
+        if _last_sync_at and wait > 0:
+            return jsonify({'ok': False, 'error': '同步过于频繁，请 %d 秒后再试' % (int(wait) + 1)}), 429
+        _last_sync_at = now
     try:
         summary = MarketDailyTurnover.sync_from_source('auto')
     except Exception:

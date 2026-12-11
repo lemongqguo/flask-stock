@@ -61,7 +61,12 @@ class StockKline(BaseModel):
             
             # 转换为DataFrame
             df = pd.DataFrame(items, columns=columns)
-            df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
+            # 雪球毫秒时间戳按 UTC 读入，再换成**北京时间**的朴素时间戳：
+            # 直接 pd.to_datetime(unit='ms') 会得到 UTC（交易日 0 点 BJ → 前一日 16:00），
+            # 与 stock_indicator / stock_valuation 的 trade_date 口径差一天。
+            df['timestamp'] = (pd.to_datetime(df['timestamp'], unit='ms', utc=True)
+                               .dt.tz_convert('Asia/Shanghai')
+                               .dt.tz_localize(None))
             
             # 计算均线（基于收盘价close）
             df['ma5'] = df['close'].rolling(window=5).mean()

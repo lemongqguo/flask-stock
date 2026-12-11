@@ -81,8 +81,9 @@ def inject_system_status():
     （未登录不渲染侧栏，没必要查）；查询失败由模型降级为 0，模板据此隐藏徽标。
     """
     from utils.system_status import build_system_status
+    from utils.access import is_admin
 
-    nav_badges = {'indicator': 0}
+    nav_badges = {'indicator': 0, 'strategy': 0}
     # `session` 依赖请求上下文：`render_template_string` 只在 app 上下文里跑时不能碰它
     if has_request_context() and session.get('user_id'):
         from models.stock_alarm import StockAlarm
@@ -90,10 +91,13 @@ def inject_system_status():
 
         # 徽标也只数自己名下的标的（多用户数据隔离）
         nav_badges['indicator'] = StockAlarm.count_recent_indicator(24, owner_user_id=owner_scope())
+        nav_badges['strategy'] = StockAlarm.count_recent_strategy(24, owner_user_id=owner_scope())
 
     return {
         'system_status': build_system_status(monitor),
         'nav_badges': nav_badges,
+        # AI 参数 / 密钥是全局配置，模板据此对普通用户隐藏入口（端点本身也有 is_admin 校验）
+        'is_admin': is_admin(),
     }
 
 

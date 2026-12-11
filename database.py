@@ -41,7 +41,7 @@ def _create_tables(conn):
             )
         """)
 
-        # 告警通知偏好（2026-10-23 账户设置）：四类开关，默认"三类开、每日汇总关"
+        # 告警通知偏好（2026-10-23 账户设置）：五类开关，默认"四类开、每日汇总关"
         # 每用户一行；无行的用户 = 用默认偏好
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS user_notify_pref (
@@ -49,6 +49,7 @@ def _create_tables(conn):
                 notify_price TINYINT NOT NULL DEFAULT 1,
                 notify_valuation TINYINT NOT NULL DEFAULT 1,
                 notify_indicator TINYINT NOT NULL DEFAULT 1,
+                notify_strategy TINYINT NOT NULL DEFAULT 1,
                 notify_daily TINYINT NOT NULL DEFAULT 0,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -221,6 +222,26 @@ def _create_tables(conn):
             )
         """)
 
+        # 单标的选股策略参数覆盖（010 估值+超跌双层选股）；字段留空表示继承全局 VAL_* 环境变量
+        # 与 stock_indicator_config 同设计：逐字段覆盖、NULL=继承，保证 DEFAULT_PARAMS 齐备
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS stock_strategy_config (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                stock_master_id INT NOT NULL UNIQUE,
+                cheap_percentile DECIMAL(8,4) NULL,
+                drawdown_normal_pct DECIMAL(8,4) NULL,
+                drawdown_global_pct DECIMAL(8,4) NULL,
+                rebound_confirm_pct DECIMAL(8,4) NULL,
+                rel_weak_pct DECIMAL(8,4) NULL,
+                panic_k DECIMAL(8,4) NULL,
+                panic_window DECIMAL(8,4) NULL,
+                panic_vol_lookback DECIMAL(8,4) NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                FOREIGN KEY (stock_master_id) REFERENCES stock_master(id) ON DELETE CASCADE
+            )
+        """)
+
         # 基准指数日线：stock_kline 靠 stock_master_id 关联订单，指数不是订单，故单独建表
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS stock_bench_kline (
@@ -231,6 +252,92 @@ def _create_tables(conn):
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 UNIQUE KEY uk_bench_date (bench_code, trade_date)
+            )
+        """)
+
+        # PE/PB 日频估值历史（010 估值+超跌策略）：估值组「自身历史分位」的数据来源。
+        # 冷启动：历史从零开始每日累积，不足 min_history_days（约 1 年）估值组整组判 False；
+        # 历史回补见根目录 backfill_valuation.py（雪球 K 线自带 pe/pb/pcf/market_capital 序列）。
+        # pcf / market_capital 为 V3（市值/经营现金流）预留，判定规则尚未接入。
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS stock_valuation_history (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                stock_master_id INT NOT NULL,
+                trade_date DATE NOT NULL,
+                pe_ttm DECIMAL(12,4),
+                pb DECIMAL(12,4),
+                pcf DECIMAL(12,4),
+                market_capital DECIMAL(18,4),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_valuation_date (stock_master_id, trade_date),
+                FOREIGN KEY (stock_master_id) REFERENCES stock_master(id) ON DELETE CASCADE,
+                INDEX idx_valuation_trade_date (trade_date)
+            )
+        """)
+
+        # 估值历史自动回补队列：新增代码后由监控线程异步补齐历史，
+        # 避免在「新增订单」请求里同步拉雪球 K 线造成阻塞/限流。
+        # 按 stock_code 去重：同一代码多个用户持有只拉一次，写多份订单行。
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS stock_valuation_backfill (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                stock_code VARCHAR(32) NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'pending',
+                attempts INT NOT NULL DEFAULT 0,
+                next_retry_at DATETIME NULL,
+                last_error VARCHAR(512) NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_val_backfill_code (stock_code),
+                INDEX idx_val_backfill_retry (status, next_retry_at)
+            )
+        """)
+
+        # 策略判定快照（010）：每轮监控按 (stock_master_id, trade_date) 幂等 upsert。
+        # 五条 flag（V1/V2/S1/S2/S3）+ 两组结论 + 组合结果；notified_at 不进 UPDATE 子句。
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS stock_strategy (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                stock_master_id INT NOT NULL,
+                trade_date DATE NOT NULL,
+                bench_code VARCHAR(16),
+                is_global TINYINT DEFAULT 0,
+                history_days INT,
+                pcf_hist_days INT,
+                price DECIMAL(12,4),
+                current_pe DECIMAL(12,4),
+                current_pb DECIMAL(12,4),
+                current_pcf DECIMAL(12,4),
+                pe_p10 DECIMAL(12,4),
+                pb_p10 DECIMAL(12,4),
+                pcf_p10 DECIMAL(12,4),
+                flag_v1 TINYINT DEFAULT 0,
+                flag_v2 TINYINT DEFAULT 0,
+                flag_v3 TINYINT DEFAULT 0,
+                val_hits TINYINT DEFAULT 0,
+                val_group TINYINT DEFAULT 0,
+                high52w DECIMAL(12,4),
+                low52w DECIMAL(12,4),
+                drawdown_52w DECIMAL(8,4),
+                rebound_from_low DECIMAL(8,4),
+                flag_s1 TINYINT DEFAULT 0,
+                ret_20d DECIMAL(8,4),
+                bench_ret_20d DECIMAL(8,4),
+                rs_20d DECIMAL(8,4),
+                flag_s2 TINYINT DEFAULT 0,
+                ret_5d DECIMAL(8,4),
+                sigma_5d DECIMAL(8,4),
+                flag_s3 TINYINT DEFAULT 0,
+                short_hits TINYINT DEFAULT 0,
+                oversold_group TINYINT DEFAULT 0,
+                combo TINYINT DEFAULT 0,
+                notified_at DATETIME NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_stock_strategy_date (stock_master_id, trade_date),
+                FOREIGN KEY (stock_master_id) REFERENCES stock_master(id) ON DELETE CASCADE,
+                INDEX idx_strategy_trade_date (trade_date)
             )
         """)
 
@@ -342,6 +449,16 @@ _COLUMN_MIGRATIONS = [
     ('users', 'role',
      "ALTER TABLE users ADD COLUMN role ENUM('user', 'admin') NOT NULL DEFAULT 'user'"),
     ('stock_master', 'user_id', 'ALTER TABLE stock_master ADD COLUMN user_id INT NULL'),
+    # 选股策略告警开关（010）：带 DEFAULT 1，存量行保持"开"，与 CREATE TABLE 的默认一致
+    ('user_notify_pref', 'notify_strategy',
+     'ALTER TABLE user_notify_pref ADD COLUMN notify_strategy TINYINT NOT NULL DEFAULT 1'),
+    # 估值历史回补（010）：pcf / market_capital 为 V3 预留列，回补脚本与雪球 K 线对齐
+    ('stock_valuation_history', 'pcf',
+     'ALTER TABLE stock_valuation_history ADD COLUMN pcf DECIMAL(12,4) NULL'),
+    ('stock_valuation_history', 'market_capital',
+     'ALTER TABLE stock_valuation_history ADD COLUMN market_capital DECIMAL(18,4) NULL'),
+    # 策略快照现价列（010）：页面「现价」列读取，存量行补列后为 NULL 显示为「—」
+    ('stock_strategy', 'price', 'ALTER TABLE stock_strategy ADD COLUMN price DECIMAL(12,4) NULL'),
 ]
 
 

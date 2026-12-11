@@ -245,6 +245,45 @@ class StockAlarm(BaseModel):
             return 0
 
     @classmethod
+    def count_recent_strategy(cls, hours=24, owner_user_id=None):
+        """
+        近 N 小时的「选股策略」类告警条数（侧栏「选股策略」徽标用，010）。
+
+        语义与 `count_recent_indicator` 一致：查询失败一律降级为 0，
+        徽标只显示真实数据（为 0 时模板隐藏徽标，不显示假数字）。
+
+        :param hours: 统计窗口（小时），非法值按 24 处理
+        :param owner_user_id: 可见范围（多用户数据隔离），徽标也只数自己名下的标的
+        :return: int；异常返回 0
+        """
+        try:
+            hours = max(int(hours), 1)
+        except (TypeError, ValueError):
+            hours = 24
+
+        owner_sql, owner_params = build_owner_where(owner_user_id, alias='sm')
+        where = f" AND {owner_sql}" if owner_sql else ""
+        query = f"""
+        SELECT COUNT(*) AS total FROM stock_alarm sa
+        JOIN stock_master sm ON sm.id = sa.stock_master_id
+        WHERE sa.alarm_type = 'strategy'
+          AND sa.alarm_time >= DATE_SUB(NOW(), INTERVAL %s HOUR){where}
+        """
+        params = [hours] + list(owner_params)
+        try:
+            result = cls.execute_query(query, tuple(params))
+        except Exception:
+            logger.exception('统计近 %s 小时策略告警数失败', hours)
+            return 0
+        if not result:
+            return 0
+        try:
+            return int(result[0].get('total') or 0)
+        except (TypeError, ValueError):
+            logger.exception('策略告警数无法转成整数：%r', result[0])
+            return 0
+
+    @classmethod
     def summarize_since(cls, hours=24):
         """
         近 N 小时告警汇总（每日汇总邮件用）。
@@ -299,6 +338,8 @@ class StockAlarm(BaseModel):
         :param owner_user_id: 可见范围（多用户数据隔离），见 `utils.access.build_owner_where`；
                               告警本身没有归属列，靠 JOIN `stock_master` 继承订单的归属
         """
+        page = max(1, int(page or 1))
+        per_page = max(1, int(per_page or 10))
         offset = (page - 1) * per_page
 
         select_part = ("SELECT sa.*, sm.stock_name, sm.stock_code "

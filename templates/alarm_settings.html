@@ -389,6 +389,7 @@
     const forms = document.querySelectorAll('.alarm-layout form[data-body]');
     let successCount = 0;
     let errorCount = 0;
+    let sessionExpired = false;
 
     for (const form of forms) {
       try {
@@ -399,7 +400,14 @@
           headers: Object.assign({ 'X-Requested-With': 'fetch' }, csrfHeader())
         });
 
-        if (response.ok || response.redirected) {
+        // fetch 默认跟随 302：会话过期时会跳到登录页并返回 200。
+        // 旧代码把 redirected 计为成功，结果一条都没保存却提示"保存成功"。
+        if (response.redirected) {
+          sessionExpired = true;
+          errorCount++;
+          break;
+        }
+        if (response.ok) {
           successCount++;
         } else {
           errorCount++;
@@ -414,7 +422,9 @@
     saveBtn.disabled = false;
     saveBtn.innerHTML = originalHtml;
 
-    if (errorCount === 0) {
+    if (sessionExpired) {
+      alert('登录状态已失效，本次未保存任何设置。请重新登录后再试。');
+    } else if (errorCount === 0) {
       alert('保存成功！');
       // 刷新页面以显示最新数据
       window.location.reload();

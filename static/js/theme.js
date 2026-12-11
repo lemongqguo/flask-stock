@@ -521,12 +521,16 @@ function initSideToggle() {
     });
   }
 
-  apply(localStorage.getItem(KEY) === '1');
+  // 隐私模式 / 存储被禁用时 localStorage 读写都会抛异常：
+  // 折叠本身必须照常生效，只把持久化降级为"本次会话有效"。
+  let saved = '0';
+  try { saved = localStorage.getItem(KEY) || '0'; } catch (e) { /* 忽略 */ }
+  apply(saved === '1');
 
   btns.forEach(btn => btn.addEventListener('click', () => {
     const collapsed = !shell.classList.contains('side-collapsed');
-    localStorage.setItem(KEY, collapsed ? '1' : '0');
     apply(collapsed);
+    try { localStorage.setItem(KEY, collapsed ? '1' : '0'); } catch (e) { /* 忽略 */ }
   }));
 }
 
@@ -662,7 +666,11 @@ function initStockDeepLink() {
   const params = new URLSearchParams(window.location.search);
   const target = params.get('stock_id');
   if (!target) return;
-  const item = document.querySelector('[data-stock-item="' + target + '"]');
+  // 直接把 URL 参数拼进 querySelector，带引号 / 括号的值会抛 SyntaxError；
+  // 由于所有 init 在同一个 DOMContentLoaded 处理器里顺序执行，异常会连带
+  // 中断后面的 AI 搜索 / 指标浮层等初始化。改成遍历 + 字符串比较，不做选择器解析。
+  const item = Array.from(document.querySelectorAll('[data-stock-item]'))
+    .find(el => el.getAttribute('data-stock-item') === target);
   if (item) item.click();
 }
 
@@ -908,27 +916,30 @@ function initMemoPreview() {
 
 document.addEventListener('DOMContentLoaded', () => {
   document.body.insertAdjacentHTML('afterbegin', SPRITE);
-  initTheme();
-  initSideToggle();
-  initSystemStatus();
-  initRefreshQuotes();
-  initTabs();
-  initLadders();
-  initSellHint();
-  initStockPick();
-  initSearchEnter();
-  initSubmitOnce();
-  initAiAnalyze();
-  initPerPageSelect();
-  initChipFilters();
-  initTextFilters();
-  initAuthTabs();
-  initPwStrength();
-  initNotifyToggles();
-  initStockDeepLink();
-  initAiSearch();
-  initAiFocusSearch();
-  initAskComposer();
-  initIndicatorDots();
-  initMemoPreview();
+  // 所有 init 跑在同一个处理器里：任何一个抛异常（例如某个页面缺元素、
+  // URL 参数异常）都会让后面全部初始化停摆。逐个隔离，坏一个只坏一个。
+  const report = (err) => console.error('[theme] 初始化失败', err);
+  try { initTheme(); } catch (err) { report(err); }
+  try { initSideToggle(); } catch (err) { report(err); }
+  try { initSystemStatus(); } catch (err) { report(err); }
+  try { initRefreshQuotes(); } catch (err) { report(err); }
+  try { initTabs(); } catch (err) { report(err); }
+  try { initLadders(); } catch (err) { report(err); }
+  try { initSellHint(); } catch (err) { report(err); }
+  try { initStockPick(); } catch (err) { report(err); }
+  try { initSearchEnter(); } catch (err) { report(err); }
+  try { initSubmitOnce(); } catch (err) { report(err); }
+  try { initAiAnalyze(); } catch (err) { report(err); }
+  try { initPerPageSelect(); } catch (err) { report(err); }
+  try { initChipFilters(); } catch (err) { report(err); }
+  try { initTextFilters(); } catch (err) { report(err); }
+  try { initAuthTabs(); } catch (err) { report(err); }
+  try { initPwStrength(); } catch (err) { report(err); }
+  try { initNotifyToggles(); } catch (err) { report(err); }
+  try { initStockDeepLink(); } catch (err) { report(err); }
+  try { initAiSearch(); } catch (err) { report(err); }
+  try { initAiFocusSearch(); } catch (err) { report(err); }
+  try { initAskComposer(); } catch (err) { report(err); }
+  try { initIndicatorDots(); } catch (err) { report(err); }
+  try { initMemoPreview(); } catch (err) { report(err); }
 });

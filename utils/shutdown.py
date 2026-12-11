@@ -109,8 +109,10 @@ class GracefulShutdown:
         logger.warning(
             '收到 %s，正在停止监控服务…（再按一次 Ctrl+C 可立即强制退出）', name
         )
-        self._run_callbacks()
+        # 看门狗必须先起：stop_monitoring 等回调可能 join 线程并卡死，
+        # 放在回调之后启动等于没有兜底，只能靠再按一次 Ctrl+C 自救。
         self._start_watchdog()
+        self._run_callbacks()
 
         # 抛回主线程，让 werkzeug / 主循环正常走收尾流程
         raise KeyboardInterrupt

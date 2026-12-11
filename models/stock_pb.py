@@ -124,3 +124,22 @@ class StockPb(BaseModel):
         """
         query = "DELETE FROM stock_pb WHERE stock_master_id = %s"
         return cls.execute_update(query, (stock_master_id,)) > 0
+
+    @classmethod
+    def get_map(cls, stock_master_ids):
+        """
+        批量取多个标的的 PB 估值记录（选股/指标列表页回填用）。
+
+        :return: {stock_master_id: 行 dict}；无记录的不出现在结果里；查询失败返回空 dict
+        """
+        if not stock_master_ids:
+            return {}
+        placeholders = ', '.join(['%s'] * len(stock_master_ids))
+        query = (f"SELECT * FROM stock_pb "
+                 f"WHERE stock_master_id IN ({placeholders})")
+        try:
+            rows = cls.execute_query(query, tuple(stock_master_ids))
+        except Exception:
+            logger.exception('批量查询 PB 估值失败 ids=%s', stock_master_ids)
+            return {}
+        return {row['stock_master_id']: row for row in rows}

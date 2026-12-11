@@ -12,6 +12,7 @@ ALARM_TYPE_PRICE = 'price'
 ALARM_TYPE_PE = 'pe'
 ALARM_TYPE_PB = 'pb'
 ALARM_TYPE_INDICATOR = 'indicator'
+ALARM_TYPE_STRATEGY = 'strategy'  # 010 估值+超跌双层选股命中
 ALARM_TYPE_UNKNOWN = 'unknown'
 
 # 邮件通知状态

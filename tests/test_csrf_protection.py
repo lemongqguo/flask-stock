@@ -25,6 +25,7 @@ FORM_TEMPLATES = {
     'ai_analysis.html': 2,        # 提问框 / 参数保存
     'alarm_settings.html': 4,     # 价格 / PE / PB / 指标 四个 tab
     'auth.html': 2,               # 登录 / 注册
+    'indicator_list.html': 1,     # 单标的阈值弹窗（fetch 提交，但保留 csrf 隐藏域兜底）
     'stock_order_form.html': 1,   # 新建 + 编辑共用
     'stock_order_list.html': 2,   # 启用停用 / 删除
 }

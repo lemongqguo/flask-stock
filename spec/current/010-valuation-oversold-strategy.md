@@ -1,6 +1,12 @@
 # 010 估值+超跌双层选股策略（Valuation + Oversold Screen）
 
-**状态**：规划（未实现）　|　**整理日期**：2026-12-04
+**状态**：**已实现**（V3 数据源除外，见 §8-3）　|　**实现日期**：2026-12-04
+**实现**：`utils/strategy_rules.py`（判定纯函数）、`models/stock_valuation.py`（估值历史 + 策略快照两表）、
+`models/stock_monitor.py`（`_check_strategy` 挂监控轮次）、`views/stock_orders.py`（`/strategy` 页面）、
+`templates/strategy_list.html`、`config.py`（`VAL_*`）、`database.py`（建表 + `notify_strategy` 迁移）、
+`utils/alarm_rules.py`（`ALARM_TYPE_STRATEGY`）、`models/account_settings.py`（通知开关）、
+`tests/test_strategy_rules.py`（31 条纯函数单测）、
+`backfill_valuation.py`（估值历史回补 CLI，2026-12-04 二次补充）
 **最后更新**：2026-12-04　①两组关系 = **AND**；②S3 口径 = **5 日累计跌幅**；③已对照项目现状完成勘察，5 个待定项落定（见 §8、§9）
 **来源**：用户提供的选股规则截图（估值.jpg）
 **定位**：纯规则判定文档，为后续实现提供精确逻辑依据
@@ -168,12 +174,20 @@ def oversold_group(...) -> bool:
 | 基准指数收盘 | 日频 | S2 | ✅ `stock_bench_kline`（每交易日自动同步） |
 | 标的市场类型 | 静态属性 | S1 阈值选择 | ✅ 由 `stock_code` 前缀推导，无需改表 |
 | 52 周高低点 | 行情快照 | S1 | ✅ 雪球 `high52w`/`low52w` 字段直取 |
-| PE 历史序列 | 日频，≥ 1 年 | V1 | ❌ 无历史存储，需新建估值历史快照表从零积累 |
-| PB 历史序列 | 日频，≥ 1 年 | V2 | ❌ 同上 |
-| 市值、经营现金流 | 季度（财报） | V3（PCF 历史） | ❌ 行情未映射市值字段，经营现金流无任何数据源 |
+| PE 历史序列 | 日频，≥ 1 年 | V1 | ✅ `stock_valuation_history`：日常监控每日累积 + `backfill_valuation.py` 回补（默认 750 交易日） |
+| PB 历史序列 | 日频，≥ 1 年 | V2 | ✅ 同上 |
+| 市值、经营现金流 | 季度（财报） | V3（PCF 历史） | ✅ 数据已回补入库（雪球 K 线自带 `pcf`/`market_capital` 列，`stock_valuation_history` 已存）；**判定规则尚未接入 V3**，接入后估值组恢复 3 选 2 |
 
-> 估值历史冷启动注意：V1/V2 需要 1 年以上历史才有分位意义，新建快照表后需每日积累 1 年才能生效；
-> 或实现时评估一次性回补历史估值数据的第三方源。V3 数据源缺口最大，实现优先级可排最后。
+> 历史回补（2026-12-04）：雪球 K 线端点自带每日 pe/pb/pcf/market_capital 序列，
+> `backfill_valuation.py` 按代码去重批量拉取写入，解决估值历史 1 年冷启动问题；
+> 写入为幂等 upsert（NULL 不覆盖已有值，日常监控刷新不会抹掉回补数据）。
+> 估值历史现约 3 年（750 交易日），远超 250 日分位门槛。
+>
+> 自动回补（2026-12-10）：新增 active 代码不再需要手动跑脚本。`StockMonitor` 每轮调用
+> `_maybe_auto_backfill()`：`stock_valuation_backfill` 按 `stock_code` 去重登记历史不足 250 行的代码，
+> 每轮小批量（`VAL_AUTO_BACKFILL_BATCH`，默认 2）拉取 750 交易日并写全部持有该代码的订单行；
+> 拉取成功即 `done`（数据源本身历史短也不反复重试），失败按 `VAL_AUTO_BACKFILL_RETRY_HOURS`
+> 冷却重试。回补只写 `stock_valuation_history`，策略快照由下一轮 `_check_strategy` 重算。
 
 ## 8. 落地口径（2026-12-04 项目勘察确认，原待定项）
 
@@ -199,3 +213,16 @@ def oversold_group(...) -> bool:
 
 > 实现建议：010 的 V1-V3 / S1-S3 判定逻辑写成 `utils/` 下纯函数（同 `indicator_rules.py` 风格，可单测），
 > 数据快照新建表、执行挂 `StockMonitor` 轮次（同 006 采集模式），告警/邮件/冷却复用现有 `_emit_alarm` 链路。
+
+## 10、小熊策略里面的策略参数弹窗字段解释：
+
+| 弹窗字段              | 作用                                                      |
+| --------------------- | --------------------------------------------------------- |
+| `cheap_percentile`    | V1/V2/V3 三条估值指标**共用**的"便宜到什么程度算便宜"分位 |
+| `drawdown_normal_pct` | S1 A 股回撤阈值                                           |
+| `drawdown_global_pct` | S1 全球标的回撤阈值                                       |
+| `rebound_confirm_pct` | S1 反弹确认                                               |
+| `rel_weak_pct`        | S2 20 日跑输基准                                          |
+| `panic_k`             | S3 恐慌波动倍数                                           |
+| `panic_window`        | S3 恐慌观察窗口                                           |
+| `panic_vol_lookback`  | S3 波动基准窗口                                           |

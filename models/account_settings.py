@@ -24,29 +24,96 @@ from utils.alarm_rules import (
     ALARM_TYPE_PE,
     ALARM_TYPE_PRICE,
     ALARM_TYPE_SELL,
+    ALARM_TYPE_STRATEGY,
 )
 from utils.indicator_rules import DEFAULT_BENCH_CODE
 
 logger = logging.getLogger(__name__)
 
-# 默认基准指数候选（设计稿要求四个；code 为雪球符号）
+# 默认基准指数候选（code 为雪球符号）。
+# 2026-12-07 新增美股，扩充为按市场映射时的全集。
 BENCHMARK_CHOICES = (
     {'code': 'SH000001', 'name': '上证指数'},
     {'code': 'SH000300', 'name': '沪深300'},
     {'code': 'SZ399006', 'name': '创业板指'},
-    {'code': 'HKHSI', 'name': '恒生指数'},
+    {'code': 'HKHSI',    'name': '恒生指数'},
+    {'code': '.INX',     'name': '标普500'},
+    {'code': '.IXIC',    'name': '纳斯达克100'},
 )
 BENCHMARK_CODES = tuple(item['code'] for item in BENCHMARK_CHOICES)
 BENCHMARK_NAMES = {item['code']: item['name'] for item in BENCHMARK_CHOICES}
 
-# 通知开关字段与设计稿四个开关一一对应
-NOTIFY_FIELDS = ('notify_price', 'notify_valuation', 'notify_indicator', 'notify_daily')
+# 股票代码形态 → 基准指数映射（雪球符号）。
+#
+# 你的库里股票代码有两种写法，必须同时识别：
+#   1) 雪球完整格式：SH600000 / SZ000001 / HK00700 / .INX / AAPL（无前缀美股）
+#   2) 实际落库简化格式：A股带 SH/SZ 前缀，但港股不带 HK、直接存 5 位数字（00700 / 09988）
+#                       美股是纯字母（PDD / AAPL），美股不会出现纯数字
+#
+# 识别顺序很重要：先前缀，再形态兜底。
+import re as _re
 
-# 默认偏好：三类告警开（与历史上"只要有收件人就发"一致），每日汇总关（避免莫名其妙多收邮件）
+_SH_SZ = _re.compile(r'^(SH|SZ|BJ)\d+$', _re.IGNORECASE)  # A股：与 trading_time / strategy_rules 同一把尺子
+_HK_PREFIX = _re.compile(r'^HK', _re.IGNORECASE)         # 港股：显式 HK 前缀（雪球完整格式）
+_HK_5DIGIT = _re.compile(r'^\d{5}$')                     # 港股：5 位纯数字（你库里主格式）
+_US_ALPHA = _re.compile(r'^[A-Z]+$', _re.IGNORECASE)     # 美股：纯字母（无前缀，如 AAPL）
+_US_OTHER = _re.compile(r'^[\.USOF]', _re.IGNORECASE)    # 美股：. / US / O / F 开头（雪球美股符号）
+_US_DOTTED = _re.compile(r'^\.[A-Z]+$|^[A-Z]+\.[A-Z]+$', _re.IGNORECASE)  # BRK.B / .AAPL
+
+
+def resolve_bench_for_stock(stock_code):
+    """
+    按股票代码**形态**返回对应市场的基准指数（雪球符号）。
+
+    语义：同一只股票不论归哪个用户持有、不论账户默认基准是什么，
+    它的 S2「20 日跑输」永远和**同市场指数**比较——
+      A股（SH/SZ）→ 沪深300（SH000300）
+      港股（HK 前缀或 5 位纯数字）→ 恒生（HKHSI）
+      美股（纯字母或 .USOF 开头）→ 标普500（.INX）
+
+    账户设置里的 bench_code 只影响页面默认显示，不影响判定。
+
+    :param stock_code: 雪球股票代码，如 SH600000 / 00700 / HK00700 / AAPL
+    :return: 基准指数雪球符号（BENCHMARK_CODES 之一）
+    """
+    if not stock_code:
+        return DEFAULT_BENCH_CODE
+    code = str(stock_code).strip().upper()
+
+    if _SH_SZ.match(code):
+        return 'SH000300'
+    # 港股：先显式 HK 前缀，再 5 位纯数字形态兜底（你库里主格式）
+    if _HK_PREFIX.match(code) or _HK_5DIGIT.match(code):
+        return 'HKHSI'
+    # 美股：纯字母、带点代码（BRK.B / .AAPL）或 .USOF 开头
+    if _US_ALPHA.match(code) or _US_DOTTED.match(code) or _US_OTHER.match(code):
+        return '.INX'
+    # 都没匹配上 → 兜底沪深300（不要因为冷门市场漏配让判定停摆）
+    return DEFAULT_BENCH_CODE
+
+
+def unique_benches_for_stocks(stock_codes):
+    """
+    一组股票对应的**唯一**基准集合（去重）。
+    监控线程每轮只需同步这几个基准的日线，避免拉无用指数。
+
+    :param stock_codes: 可迭代的雪球股票代码（None / 空 → 返回空 set）
+    :return: set of bench_code strings
+    """
+    if not stock_codes:
+        return set()
+    return {resolve_bench_for_stock(c) for c in stock_codes if c}
+
+# 通知开关字段与设计稿开关一一对应（notify_strategy 为 010 选股策略新增）
+NOTIFY_FIELDS = ('notify_price', 'notify_valuation', 'notify_indicator',
+                 'notify_strategy', 'notify_daily')
+
+# 默认偏好：四类告警开（与历史上"只要有收件人就发"一致），每日汇总关（避免莫名其妙多收邮件）
 DEFAULT_NOTIFY_PREFS = {
     'notify_price': 1,
     'notify_valuation': 1,
     'notify_indicator': 1,
+    'notify_strategy': 1,
     'notify_daily': 0,
 }
 
@@ -57,6 +124,7 @@ ALARM_TYPE_TO_NOTIFY_FIELD = {
     ALARM_TYPE_PE: 'notify_valuation',
     ALARM_TYPE_PB: 'notify_valuation',
     ALARM_TYPE_INDICATOR: 'notify_indicator',
+    ALARM_TYPE_STRATEGY: 'notify_strategy',
 }
 
 # 生效账户查询：非 NULL 的 updated_at 按时间倒序在前，NULL（从未保存过）按 id 兜底

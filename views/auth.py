@@ -33,8 +33,13 @@ def _is_safe_redirect(target):
     """
     if not target:
         return False
+    # Chrome/Edge 会把 Location: /\evil.com 里的反斜杠规范化成 //evil.com，
+    # 变成协议相对 URL 跳到外站；`//evil.com` 本身也要拦（netloc 非空会被下面拦住）。
+    # 与 stock_orders._safe_list_url 保持同一口径。
+    if '\\' in target or target.startswith('//'):
+        return False
     parsed = urlparse(target)
-    return not parsed.scheme and not parsed.netloc
+    return not parsed.scheme and not parsed.netloc and target.startswith('/')
 
 
 @auth_bp.route('/register', methods=['GET', 'POST'])
@@ -74,6 +79,9 @@ def login():
 
         user = User.authenticate(username, password)
         if user:
+            # 登录成功后轮换会话：先清空再写身份，避免攻击者预置的 session ID
+            # 在受害者登录后仍然有效（会话固定 / session fixation）。
+            session.clear()
             session['user_id'] = user.id
             session['username'] = user.username
             # 角色写进 session（2026-10-26 多用户数据隔离）：后续请求不必再查 users 表。

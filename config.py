@@ -265,14 +265,20 @@ class Config:
     MONITOR_ERROR_SLEEP = _get_int('MONITOR_ERROR_SLEEP', 5)      # 空轮询/异常时的休眠秒数
     # 雪球退避期的休眠上限（退避期整轮跳过，睡 min(剩余退避, 本值) 后重试）
     MONITOR_OFF_HOURS_SLEEP = _get_int('MONITOR_OFF_HOURS_SLEEP', 300)
-    # 每轮之间的休眠秒数：交易时段默认 0（一轮结束立即下一轮，靠下面的 per-stock 节流控频），
+    # 每轮之间的休眠秒数：交易时段默认 30s（一轮结束后歇 30s 再开——
+    # 之前默认 0 意味着一轮结束立即下一轮，雪球节流 30~300s 能兜住，但
+    # 雪球挂了走降级源时若 QUOTE_FALLBACK_MIN_INTERVAL 配错会把腾讯/东财打爆）；
     # 非交易时段默认 1800s——收盘后照常采集，只是放慢（2026-10-23，见 spec/changes/2026-10-23-offhours-collection.md）
-    MONITOR_ROUND_INTERVAL = _get_int('MONITOR_ROUND_INTERVAL', 0)
+    # 允许范围 [0, 300]；超大值等于"自动监控停摆"，上限 300s 够用
+    _mri_raw = _get_int('MONITOR_ROUND_INTERVAL', 30)
+    MONITOR_ROUND_INTERVAL = max(0, min(300, _mri_raw))
     MONITOR_OFF_HOURS_ROUND_INTERVAL = _get_int('MONITOR_OFF_HOURS_ROUND_INTERVAL', 1800)
 
-    # 行情拉取节流区间（秒），用于规避雪球限流
-    FETCH_MIN_DELAY = _get_float('FETCH_MIN_DELAY', 30.0)
-    FETCH_MAX_DELAY = _get_float('FETCH_MAX_DELAY', 300.0)
+    # 行情拉取节流区间（秒）——交易时段全局串行，雪球端每 MIN~MAX 秒来 1 个。
+    # 8~15s 是风控安全边界内的合理值：登录 token 连续几周不会被封，
+    # 同时 93 只一轮 ≈ 18 分钟 / 150 只一轮 ≈ 29 分钟，交易时段（240min）能覆盖 8~13 轮。
+    FETCH_MIN_DELAY = _get_float('FETCH_MIN_DELAY', 8.0)
+    FETCH_MAX_DELAY = _get_float('FETCH_MAX_DELAY', 15.0)
     # 非交易时段每只标的的节流区间（秒）：收盘后价格不变，放慢即可，不再整轮停采
     MONITOR_OFF_HOURS_FETCH_MIN_DELAY = _get_float('MONITOR_OFF_HOURS_FETCH_MIN_DELAY', 60.0)
     MONITOR_OFF_HOURS_FETCH_MAX_DELAY = _get_float('MONITOR_OFF_HOURS_FETCH_MAX_DELAY', 300.0)
@@ -324,6 +330,30 @@ class Config:
     IND_COOLDOWN_HOURS = _get_int('IND_COOLDOWN_HOURS', 24)
     IND_BENCH_WINDOW_DAYS = _get_int('IND_BENCH_WINDOW_DAYS', 40)    # 基准日线采集窗口（自然日）
 
+    # --- 估值+超跌双层选股（010 选股策略）---
+    # 判定纯函数在 utils/strategy_rules.py（DEFAULT_PARAMS 与此处一致）；全局开关关闭时不采集不告警
+    VAL_ENABLED = _get_bool('VAL_ENABLED', True)
+    VAL_MIN_HISTORY_DAYS = _get_int('VAL_MIN_HISTORY_DAYS', 250)      # 估值历史最短交易日数（约 1 年）
+    VAL_CHEAP_PERCENTILE = _get_float('VAL_CHEAP_PERCENTILE', 10.0)   # 自身历史最便宜百分位区间
+    VAL_MIN_HITS = _get_int('VAL_MIN_HITS', 2)                        # 估值组命中条数（当前 V1/V2 两条）
+    VAL_DRAWDOWN_NORMAL_PCT = _get_float('VAL_DRAWDOWN_NORMAL_PCT', 30.0)  # 普通股票回撤阈值
+    VAL_DRAWDOWN_GLOBAL_PCT = _get_float('VAL_DRAWDOWN_GLOBAL_PCT', 25.0)  # 全球标的回撤阈值
+    VAL_REBOUND_CONFIRM_PCT = _get_float('VAL_REBOUND_CONFIRM_PCT', 5.0)   # 低点反弹确认幅度
+    VAL_REL_WEAK_WINDOW = _get_int('VAL_REL_WEAK_WINDOW', 20)         # 相对基准窗口（交易日）
+    VAL_REL_WEAK_PCT = _get_float('VAL_REL_WEAK_PCT', 15.0)           # 跑输基准百分点
+    VAL_PANIC_WINDOW = _get_int('VAL_PANIC_WINDOW', 5)                # 恐慌观察窗口（交易日）
+    VAL_PANIC_VOL_LOOKBACK = _get_int('VAL_PANIC_VOL_LOOKBACK', 60)   # 恐慌波动基准窗口（不含当前窗口）
+    VAL_PANIC_K = _get_float('VAL_PANIC_K', 2.0)                      # 恐慌波动倍数（调优参数）
+    VAL_SHORT_MIN_HITS = _get_int('VAL_SHORT_MIN_HITS', 2)            # 超跌组命中条数
+    VAL_COOLDOWN_HOURS = _get_int('VAL_COOLDOWN_HOURS', 24)           # 策略命中是持续状态，同指标类走长冷却
+    VAL_HISTORY_LIMIT = _get_int('VAL_HISTORY_LIMIT', 320)             # 每次拉取的估值历史条数
+    VAL_KLINE_LIMIT = _get_int('VAL_KLINE_LIMIT', 80)                 # S3 需要的收盘价条数（2×5+60+1=71）
+    # 新增代码的估值历史自动回补：监控线程小批量异步处理，失败按冷却时间重试
+    VAL_AUTO_BACKFILL_ENABLED = _get_bool('VAL_AUTO_BACKFILL_ENABLED', True)
+    VAL_AUTO_BACKFILL_DAYS = _get_int('VAL_AUTO_BACKFILL_DAYS', 750)   # 每个代码回补的交易日数
+    VAL_AUTO_BACKFILL_BATCH = _get_int('VAL_AUTO_BACKFILL_BATCH', 2)   # 每轮最多处理的代码数
+    VAL_AUTO_BACKFILL_RETRY_HOURS = _get_int('VAL_AUTO_BACKFILL_RETRY_HOURS', 24)  # 失败重试间隔
+
     # --- AI 个股分析（007）---
     # AI_API_KEY 只从环境变量读取，**不入库、不回显、不写日志**；
     # 其余默认值可被 stock_ai_config 表覆盖（该表不存任何凭据）
@@ -362,8 +392,11 @@ class Config:
     QUOTE_FALLBACK_ENABLED = _get_bool('QUOTE_FALLBACK_ENABLED', True)
     QUOTE_FALLBACK_ORDER = _get_str('QUOTE_FALLBACK_ORDER', 'tencent,eastmoney')
     # 同一代码两次降级请求的最小间隔（秒）：降级路径不走雪球节流，必须单独限频，
-    # 否则交易时段轮间隔为 0 时会把公共接口打爆
-    QUOTE_FALLBACK_MIN_INTERVAL = _get_float('QUOTE_FALLBACK_MIN_INTERVAL', 30.0)
+    # 否则交易时段轮间隔 + 降级源 = 会把公共接口打爆。
+    # 允许范围 [1, 300]：0 等于完全绕过节流（曾有 `or 0` 允许这种危险配置），
+    # 超过 300s 太慢，也没意义。默认 30s，与雪球 FETCH_MIN_DELAY 同量级。
+    _qfmi_raw = _get_float('QUOTE_FALLBACK_MIN_INTERVAL', 30.0)
+    QUOTE_FALLBACK_MIN_INTERVAL = max(1.0, min(300.0, _qfmi_raw))
     # 单个降级源连续失败后的冷却秒数（秒）：避免对一个挂掉的端点反复重试
     QUOTE_FALLBACK_BACKOFF_SECONDS = _get_int('QUOTE_FALLBACK_BACKOFF_SECONDS', 300)
 

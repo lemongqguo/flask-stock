@@ -25,6 +25,8 @@
 {% macro val(v, suffix='%') -%}{{ '—' if v is none else '%.2f'|format(v|float) ~ suffix }}{%- endmacro %}
 {# 阈值去掉多余的 0：5.0 → 5、2.5 → 2.5 #}
 {% macro th(v, suffix='%') -%}{{ '%g'|format(v|float) ~ suffix }}{%- endmacro %}
+{# 弹窗回填用：与告警设置页 numval 同口径，None 不调用本宏（外层已判空） #}
+{% macro numval(v) -%}{{ "%.6g"|format(v|float) }}{%- endmacro %}
 
 {# 组合信号列：状态徽标 + 四点命中指示器（命中一颗亮一颗并呼吸，悬停看明细） #}
 {% macro combo_cell(ind, combo, low_drawdown) -%}
@@ -98,7 +100,17 @@
             <input type="text" name="search" value="{{ search_query }}" placeholder="搜索名称或代码…">
             <button type="submit" class="search-btn">搜索</button>
         </form>
-        <span class="result-count">共 {{ total_count }} 只标的</span>
+        {# 状态筛选 chip（与订单列表同款，前端声明式过滤，不发请求） #}
+        <div class="chips" data-chip-filter="status,alarm"
+             data-chip-rows=".table-indicator tbody tr[data-status]"
+             data-chip-count="#indicator-result-count"
+             data-total="{{ total_count }}">
+            <button type="button" class="chip on" data-filter="all">全部</button>
+            <button type="button" class="chip" data-filter="active">监控中</button>
+            <button type="button" class="chip" data-filter="inactive">已暂停</button>
+            <button type="button" class="chip" data-filter="alarm">触发告警</button>
+        </div>
+        <span class="result-count" id="indicator-result-count">共 {{ total_count }} 只标的</span>
         <span class="spacer"></span>
         <select class="select" data-perpage>
             <option value="{{ url_for('stock.indicator_list', page=page, per_page=5, search=search_query) }}" {% if per_page == 5 %}selected{% endif %}>每页 5 条</option>
@@ -117,7 +129,7 @@
     <div class="empty-row" style="padding:48px 20px">暂无监控标的，请先添加订单</div>
     {% else %}
     <div class="table-wrap">
-        {# 七列全定宽（合计 1160 = .table-indicator 的 min-width）：
+        {# 八列全定宽（合计 1250 = .table-indicator 的 min-width）：
            宽度不够就横向滚动（.table-wrap overflow-x:auto），绝不反向压列宽 #}
         <table class="table-indicator">
             <colgroup>
@@ -128,6 +140,7 @@
                 <col style="width:140px">
                 <col style="width:200px">
                 <col style="width:110px">
+                <col style="width:90px">
             </colgroup>
             <thead>
                 <tr>
@@ -138,13 +151,15 @@
                     <th class="right">5 日 / 20 日</th>
                     <th>组合信号</th>
                     <th>更新于</th>
+                    <th>操作</th>
                 </tr>
             </thead>
             <tbody>
             {% for row in rows %}
             {% set stock = row.stock %}
             {% set ind = row.indicator %}
-                <tr>
+            {% set is_alarm = row.combo or row.low_drawdown %}
+                <tr data-status="{{ stock.status or 'active' }}" data-alarm="{{ 'alarm' if is_alarm else 'none' }}">
                     <td class="{{ 'has-owner-marker' if stock.show_owner_marker else '' }}">
                         {% if stock.show_owner_marker %}
                         <span class="owner-marker" role="img" aria-label="其他普通用户的订单" title="其他普通用户的订单"></span>
@@ -201,6 +216,22 @@
                         {% endif %}
                     </td>
                     <td class="num">{{ row.trade_date_text or '—' }}</td>
+                    <td>
+                        {# 单标的阈值覆盖：当前值塞进 data-*，弹窗打开时回填，提交后由 JS 同步回写 #}
+                        {% set cfg = config_map.get(stock.id) %}
+                        <button type="button" class="btn btn-ghost btn-sm" data-ind-config
+                                data-stock-id="{{ stock.id }}"
+                                data-stock-name="{{ stock.stock_name }}"
+                                data-low52w-near-pct="{{ numval(cfg.low52w_near_pct) if cfg and cfg.low52w_near_pct is not none else '' }}"
+                                data-drawdown-52w-pct="{{ numval(cfg.drawdown_52w_pct) if cfg and cfg.drawdown_52w_pct is not none else '' }}"
+                                data-rs20-pct="{{ numval(cfg.rs20_pct) if cfg and cfg.rs20_pct is not none else '' }}"
+                                data-rs5-ratio="{{ numval(cfg.rs5_ratio) if cfg and cfg.rs5_ratio is not none else '' }}"
+                                data-rs5-min-drop-pct="{{ numval(cfg.rs5_min_drop_pct) if cfg and cfg.rs5_min_drop_pct is not none else '' }}"
+                                data-rs5-min-bench-drop-pct="{{ numval(cfg.rs5_min_bench_drop_pct) if cfg and cfg.rs5_min_bench_drop_pct is not none else '' }}"
+                                title="调整 {{ stock.stock_name }} 的指标阈值，留空继承全局">
+                            <svg width="13" height="13"><use href="#i-edit"/></svg> 阈调
+                        </button>
+                    </td>
                 </tr>
             {% endfor %}
             </tbody>
@@ -257,8 +288,152 @@
             单条命中的标的太多（尤其 52 周回撤是长期持续状态），不作为告警依据。<br>
             52 周高低取自行情源原始字段，不自行计算窗口；
             <b>上市不足 20 个交易日或基准未采集到的指标显示为「—」，不参与判定</b>（宁可不报，不可误报）。
-            阈值可到「告警设置 → 指标告警」按标的覆盖，留空继承上面这些全局值。
+            阈值可在每行「操作 → 阈值」或「告警设置 → 指标告警」按标的覆盖，留空继承上面这些全局值。
         </div>
     </div>
 </div>
+
+{# 单标的阈值弹窗：与「告警设置 → 指标告警」同一份后端逻辑（同路由同字段），
+   只是改在本页弹窗提交，fetch 走 alarm_settings 的 JSON 分支 #}
+<div class="ind-modal-mask" id="ind-th-modal" hidden>
+    <div class="ind-modal" role="dialog" aria-modal="true" aria-labelledby="ind-th-title">
+        <div class="ind-modal-head">
+            <div class="section-title" id="ind-th-title" style="margin:0">调整指标阈值</div>
+            <button type="button" class="btn btn-ghost btn-sm" data-ind-close title="关闭">&times;</button>
+        </div>
+        <form method="POST" action="{{ url_for('stock.alarm_settings') }}" id="ind-th-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="stock_id" value="">
+            <input type="hidden" name="alarm_type" value="indicator">
+            <div class="hint-inline" style="margin:0 0 14px">
+                <svg width="15" height="15"><use href="#i-info"/></svg>
+                <div>以下为 <b data-ind-stock-name></b> 的专属阈值，<b>留空即继承全局值</b>（占位提示里的数就是全局值）。
+                    保存后下一轮询周期生效，指标类告警单独按 {{ cooldown_hours }} 小时冷却。</div>
+            </div>
+            <div class="section-title">长期指标</div>
+            <div class="grid-2">
+                <div class="field">
+                    <label>52 周新低阈值（%）</label>
+                    <input class="input" type="number" step="0.1" min="0.1" max="100" name="low52w_near_pct"
+                           placeholder="全局 {{ global_thresholds.low52w_near_pct }}">
+                </div>
+                <div class="field">
+                    <label>52 周回撤阈值（%）</label>
+                    <input class="input" type="number" step="0.1" min="0.1" max="100" name="drawdown_52w_pct"
+                           placeholder="全局 {{ global_thresholds.drawdown_52w_pct }}">
+                </div>
+            </div>
+            <div class="section-title">短期指标</div>
+            <div class="grid-2">
+                <div class="field">
+                    <label>20 日跑输（百分点）</label>
+                    <input class="input" type="number" step="0.1" min="0.1" max="100" name="rs20_pct"
+                           placeholder="全局 {{ global_thresholds.rs20_pct }}">
+                </div>
+                <div class="field">
+                    <label>5 日倍数阈值</label>
+                    <input class="input" type="number" step="0.1" min="0.1" max="20" name="rs5_ratio"
+                           placeholder="全局 {{ global_thresholds.rs5_ratio }}">
+                </div>
+                <div class="field">
+                    <label>护栏 · 个股 5 日最小跌幅（%）</label>
+                    <input class="input" type="number" step="0.1" min="0" max="100" name="rs5_min_drop_pct"
+                           placeholder="全局 {{ global_thresholds.rs5_min_drop_pct }}">
+                </div>
+                <div class="field">
+                    <label>护栏 · 基准 5 日最小跌幅（%）</label>
+                    <input class="input" type="number" step="0.1" min="0" max="100" name="rs5_min_bench_drop_pct"
+                           placeholder="全局 {{ global_thresholds.rs5_min_bench_drop_pct }}">
+                </div>
+            </div>
+            <div class="ind-modal-msg" data-ind-msg hidden></div>
+            <div class="panel-actions" style="justify-content:flex-end;padding:16px 0 0;border-top:none">
+                <button type="button" class="btn" data-ind-close>取消</button>
+                <button type="submit" class="btn btn-primary" data-ind-save>保存</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+/* 单标的阈值弹窗：回填 → fetch 提交 → 成功后把新值同步回行内按钮的 data-*，
+   不刷新页面（flag 状态要等下一轮采集才变，刷新没有意义） */
+(function() {
+  const mask = document.getElementById('ind-th-modal');
+  if (!mask) return;
+  const form = document.getElementById('ind-th-form');
+  const msg = mask.querySelector('[data-ind-msg]');
+  const saveBtn = mask.querySelector('[data-ind-save]');
+  const FIELDS = ['low52w_near_pct', 'drawdown_52w_pct', 'rs20_pct',
+                  'rs5_ratio', 'rs5_min_drop_pct', 'rs5_min_bench_drop_pct'];
+  let currentBtn = null;
+
+  function showMsg(text, isError) {
+    msg.hidden = false;
+    msg.textContent = text;
+    msg.classList.toggle('error', !!isError);
+  }
+
+  function open(btn) {
+    currentBtn = btn;
+    form.reset();
+    form.elements.stock_id.value = btn.dataset.stockId;
+    mask.querySelector('[data-ind-stock-name]').textContent = btn.dataset.stockName || '';
+    FIELDS.forEach(name => {
+      // dataset 是 camelCase：data-low52w-near-pct → low52wNearPct
+      const key = name.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+      form.elements[name].value = btn.dataset[key] || '';
+    });
+    msg.hidden = true;
+    mask.hidden = false;
+    form.elements.low52w_near_pct.focus();
+  }
+
+  function close() {
+    mask.hidden = true;
+    currentBtn = null;
+  }
+
+  document.querySelectorAll('[data-ind-config]').forEach(btn => {
+    btn.addEventListener('click', () => open(btn));
+  });
+  mask.querySelectorAll('[data-ind-close]').forEach(el => el.addEventListener('click', close));
+  mask.addEventListener('click', e => { if (e.target === mask) close(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !mask.hidden) close(); });
+
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    saveBtn.disabled = true;
+    saveBtn.textContent = '保存中…';
+    try {
+      const response = await fetch(form.action, {
+        method: 'POST',
+        body: new FormData(form),
+        headers: Object.assign({ 'X-Requested-With': 'fetch' }, csrfHeader())
+      });
+      const result = await response.json().catch(() => null);
+      if (response.ok && result && result.ok) {
+        // 同步回写按钮 data-*，下次打开就是新值
+        if (currentBtn) {
+          FIELDS.forEach(name => {
+            const key = name.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+            currentBtn.dataset[key] = form.elements[name].value;
+          });
+        }
+        close();
+        alert(result.message || '保存成功！');
+      } else {
+        showMsg((result && result.message) || '保存失败，请稍后重试。', true);
+      }
+    } catch (err) {
+      showMsg('网络异常，保存失败，请稍后重试。', true);
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '保存';
+    }
+  });
+})();
+</script>
 {% endblock %}
